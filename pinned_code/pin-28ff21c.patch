@@ -1,0 +1,2208 @@
+--- a/simulations/approximate_hits/aker_real/aker_tune.py
++++ b/simulations/approximate_hits/aker_real/aker_tune.py
+@@ -208,6 +208,62 @@
+         list(ex.map(do, full))
+ 
+ 
++def run_jobs(jobs, workers, first_core):
++    slots = list(range(first_core, first_core + workers))
++    lock = threading.Lock()
++
++    def do(job):
++        with lock:
++            c = slots.pop(0)
++        try:
++            run_one(*job, c)
++        finally:
++            with lock:
++                slots.append(c)
++                slots.sort()
++    with ThreadPoolExecutor(workers) as ex:
++        list(ex.map(do, jobs))
++
++
++def ranked_aker(prep, b, mode="aker"):
++    """Settings of one mode (aker or prox) of the prefix stage that meet the target, best prefix hit rate first (the order
++    best_per_mode takes its top 3)."""
++    global DIRSUF
++    DIRSUF = "_pre"
++    runs = [r for r in stage_runs(prep, b) if aker_series.parse(r[0])["mode"] == mode and r[3] >= TARGET]
++    DIRSUF = ""
++    return [(r[0], r[1]) for r in sorted(runs, key=lambda r: -r[2])]
++
++
++def confirm_until_floor(cells, workers, first_core, max_new=None, mode="aker"):
++    """Full-stream runs of the ranked Aker settings in rank order, a batch of `workers` at a time, until a batch holds a run with
++    retention >= TARGET or the list ends. Runs that already exist count as tried. max_new caps the new runs (dry runs)."""
++    global DIRSUF
++    DIRSUF = ""
++    for cell in cells:
++        prep, b = cell.split(":")
++        ranked = ranked_aker(prep, b, mode)
++        tried, new = [], 0
++        for i in range(0, len(ranked), workers):
++            batch = ranked[i:i + workers]
++            todo = [(prep, b, s, x) for s, x in batch if result(prep, b, s, x) is None]
++            if max_new is not None:
++                todo = todo[:max(0, max_new - new)]
++            print(f"confirm batch {i // workers}: {len(todo)} new runs", flush=True)
++            run_jobs(todo, workers, first_core)
++            new += len(todo)
++            for rank, (s, x) in enumerate(batch, start=i):
++                r = result(prep, b, s, x)
++                if r:
++                    tried.append(dict(rank=rank, series=s, x=x, hit=r[0], ret=r[1], meets=r[1] >= TARGET))
++            if any(t["meets"] for t in tried) or (max_new is not None and new >= max_new):
++                break
++        out = dict(target=TARGET, ranked=len(ranked), tried=len(tried), new_runs=new, passed=any(t["meets"] for t in tried),
++                   remaining=len(ranked) - len(tried), runs=tried)
++        (cell_dir(prep, b) / ("CONFIRM.json" if mode == "aker" else f"CONFIRM_{mode}.json")).write_text(json.dumps(out, indent=1))
++        print(json.dumps({k: v for k, v in out.items() if k != "runs"}), flush=True)
++
++
+ def summary(cells):
+     for cell in cells:
+         prep, b = cell.split(":")
+@@ -238,6 +294,10 @@
+     ap.add_argument("--prox-grid", type=float, nargs="+", default=None, help="Proximity+ grid (default PROX_GRID)")
+     ap.add_argument("--init-grid", type=float, nargs="+", default=None, help="Aker initial-threshold grid (default INIT_GRID)")
+     ap.add_argument("--alpha-t", type=float, nargs="+", default=None, help="Aker alpha_T values (default ALPHA_T)")
++    ap.add_argument("--confirm-until-floor", action="store_true", help="only the full-stream confirmation of Aker's ranked prefix "
++                    "settings, in rank order, until one meets --target or the list ends (CONFIRM.json in the cell folder)")
++    ap.add_argument("--confirm-mode", choices=["aker", "prox"], default="aker", help="with --confirm-until-floor: which mode's ranked list")
++    ap.add_argument("--max-new", type=int, default=None, help="with --confirm-until-floor: at most this many new runs (dry runs)")
+     ap.add_argument("--backend-file", default=None, help="labels = this backend's answers (needs --backend-target)")
+     ap.add_argument("--backend-target", default="0.95")
+     a = ap.parse_args()
+@@ -253,6 +313,9 @@
+     NO_PIN = a.no_pin
+     if a.summary:
+         return summary(a.cells)
++    if a.confirm_until_floor:
++        confirm_until_floor(a.cells, a.workers, a.first_core, a.max_new, a.confirm_mode)
++        return summary(a.cells)
+     tune(a.cells, a.workers, a.first_core)
+     summary(a.cells)
+ 
+--- a/simulations/approximate_hits/aker_real/eval_aker_real.py
++++ b/simulations/approximate_hits/aker_real/eval_aker_real.py
+@@ -151,7 +151,7 @@
+     events(i) returns the inserts / deletes scheduled at or before request i
+     (applied before it, one request at a time)."""
+ 
+-    def __init__(self, args, prep, top):
++    def __init__(self, args, prep, top, stream=None):
+         from simulations.approximate_hits.online_sim import approximate_rows, measured_recall
+         self.present, self.ev = None, None
+         kind = args.data_change
+@@ -180,7 +180,16 @@
+             self.truth_rows = np.load(prep / "topU1000.npy")
+         else:
+             self.truth_rows = top
+-        if args.backend_file:
++        self.labels = None
++        if args.backend_stream_labels:
++            if kind == "none":
++                raise SystemExit("--backend-stream-labels needs a changing database (--data-change)")
++            from simulations.approximate_hits.backend_states import RequestLabels
++            self.labels = RequestLabels(args.backend_stream_labels)
++            self.labels.check_stream(stream)
++            self.answer_rows = self.labels.initial_rows(len(self.truth_rows))[0]
++            self.recall_measured = float(self.labels.meta.get("recall", {}).get("mean", 0.0))
++        elif args.backend_file:
+             # a real index (eval_real_backend.py): its top-20 answers at the
+             # search effort tuned to --backend-target recall@10
+             if kind != "none":
+@@ -218,6 +227,8 @@
+ 
+     def events(self, i):
+         """(inserted ids, deleted ids) scheduled at or before request i, not yet applied."""
++        if self.labels is not None:
++            self.labels.refresh(self.answer_rows, None, i, i + 1)
+         if self.ev is None:
+             return None, None
+         j = int(np.searchsorted(self.ev["t"], i, side="right"))
+@@ -447,6 +458,8 @@
+     ap.add_argument("--prox-frac", type=float, default=None,
+                     help="Proximity mode (one fixed global threshold): threshold = this fraction of the "
+                          "median squared distance from a trace query to its nearest neighbor")
++    ap.add_argument("--backend-stream-labels", type=str, default=None,
++                    help="with --data-change: folder of per-request backend answers (backend_states.py)")
+     ap.add_argument("--backend-file", type=str, default=None,
+                     help="real-index answers (results/backends/<prep>/<index>.npz)")
+     ap.add_argument("--backend-target", type=str, default="0.95")
+@@ -480,7 +493,7 @@
+             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+             Path(args.out).write_text(json.dumps(res, indent=1))
+         return
+-    res = run_quality(args, db, q, World(args, prep, top), stream)
++    res = run_quality(args, db, q, World(args, prep, top, stream), stream)
+     phase_key = f"phase_{args.stream}" if args.stream != "trace" else None
+     streams = np.load(prep / "streams.npz")
+     if phase_key in streams.files or (args.stream == "shift" and "phase" in streams.files):
+--- /dev/null
++++ b/simulations/approximate_hits/backend_states.py
+@@ -0,0 +1,50 @@
++"""Backend labels of a run with a changing database (--backend-stream-labels DIR): for every request of the stream, in stream order,
++the answer and the deep list the combined DiskANN backend (static index + in-memory index of the inserts, minus the deleted ids)
++gave at that request, after every insert and delete scheduled up to it. fresh_backend.py writes the folder; online_sim.py and
++eval_aker_real.py keep one row per query id (the backend's latest answer, as a cache stores it) and refresh the rows of the
++requests they are about to process.
++
++  DIR/labels.json    {"n": requests, "answer_width": .., "deep_width": .., "recall": {...}, ...}
++  DIR/ids.npy        (n,) query id of every request
++  DIR/answer.npy     (n, answer_width) int32
++  DIR/deep.npy       (n, deep_width) int32
++"""
++import json
++from pathlib import Path
++
++import numpy as np
++
++
++class RequestLabels:
++    def __init__(self, folder):
++        self.dir = Path(folder)
++        self.meta = json.loads((self.dir / "labels.json").read_text())
++        self.ids = np.load(self.dir / "ids.npy")
++        self.answer = np.load(self.dir / "answer.npy", mmap_mode="r")
++        self.deep = np.load(self.dir / "deep.npy", mmap_mode="r")
++        if not (len(self.ids) == len(self.answer) == len(self.deep) == self.meta["n"]):
++            raise SystemExit(f"{self.dir}: ids, answer and deep must have one row per request")
++
++    def check_stream(self, stream):
++        n = len(stream)
++        if n > len(self.ids) or not np.array_equal(np.asarray(stream), self.ids[:n]):
++            raise SystemExit(f"{self.dir}: labels were made for another stream")
++
++    def initial_rows(self, n_queries):
++        """(answer_rows, deep_rows) per query id, each from the query's first request; ids never asked stay -1."""
++        ans = np.full((n_queries, self.answer.shape[1]), -1, dtype=np.int32)
++        deep = np.full((n_queries, self.deep.shape[1]), -1, dtype=np.int32)
++        ids, first = np.unique(self.ids, return_index=True)
++        ans[ids] = self.answer[first]
++        deep[ids] = self.deep[first]
++        return ans, deep
++
++    def refresh(self, answer_rows, deep_rows, start, stop):
++        """Rows of the queries of requests [start, stop) take those requests' labels (a later request wins); deep_rows may be None."""
++        stop = min(stop, len(self.ids))
++        if start >= stop:
++            return
++        ids = self.ids[start:stop]
++        answer_rows[ids] = self.answer[start:stop]
++        if deep_rows is not None:
++            deep_rows[ids] = self.deep[start:stop]
+--- a/simulations/approximate_hits/final_data.py
++++ b/simulations/approximate_hits/final_data.py
+@@ -33,8 +33,8 @@
+ 
+ 
+ def windows(log, args, size=WINDOW):
+-    """Per window of about `size` queries: (end t, hit rate, recall of hits against the labels, audited recall estimate or nan,
+-    recall of hits against the exact ranking)."""
++    """Per window of about `size` queries, plus the shorter last window: (end t, hit rate, recall of hits against the labels,
++    audited recall estimate or nan, recall of hits against the exact ranking)."""
+     out = []
+     n = s = a = 0
+     rec = exact = aud = 0.0
+@@ -49,6 +49,8 @@
+             out.append((b["t"], s / n, rec / s if s else 1.0, aud / a if a else float("nan"), exact / s if s else 1.0))
+             n = s = a = 0
+             rec = exact = aud = 0.0
++    if n:
++        out.append((b["t"], s / n, rec / s if s else 1.0, aud / a if a else float("nan"), exact / s if s else 1.0))
+     return out
+ 
+ 
+--- /dev/null
++++ b/simulations/approximate_hits/fresh_backend.py
+@@ -0,0 +1,505 @@
++#!/usr/bin/env python3
++"""DiskANN backend for the experiments with data updates (FreshDiskANN-style, no merge during the stream).
++
++A static on-disk DiskANN index over the initially present vectors stays unchanged. Inserts go to an in-memory dynamic
++DiskANN index (same graph settings), deletes to a delete set. A request searches both indexes at that moment, drops deleted
++ids, merges by distance and returns the top answer_width ids and the top deep_width ids. Labels are made in stream order
++(one row per request) and read by online_sim.py / eval_aker_real.py through --backend-stream-labels (backend_states.py).
++
++  build   static index over the initial set                  -> <work>/static (+ base_ids.npy)
++  labels  tune the search list, label the stream, recall      -> <out>/{ids,answer,deep}.npy, labels.json
++  selftest  real diskannpy on a small synthetic database
++
++  PYTHONPATH=. .venv-ann/bin/python simulations/approximate_hits/fresh_backend.py build --prep <prep> --work <dir>
++"""
++import sys
++import hashlib
++import json
++import time
++import argparse
++import logging
++from pathlib import Path
++
++sys.path.append(str(Path(__file__).parent.parent.parent))
++import numpy as np
++
++logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
++logger = logging.getLogger(__name__)
++GRID = [10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 160, 200, 256, 320, 400, 512, 640, 800, 1000, 1250, 1600, 2000]
++GRAPH = {"spacev": (64, 100, 32), "triviaqa": (96, 100, 512)}
++RECALL_FLOOR = 0.93
++INF = np.float32(np.inf)
++
++
++def merge(ids_a, dist_a, ids_b, dist_b, deleted, k):
++    """Top k of the union of two candidate lists by distance, without deleted or repeated ids; -1 pads."""
++    ids = np.concatenate([ids_a, ids_b])
++    dist = np.concatenate([dist_a, dist_b]).astype(np.float32)
++    ok = (ids >= 0) & ~deleted[np.where(ids >= 0, ids, 0)]
++    ids, dist = ids[ok], dist[ok]
++    order = np.argsort(dist, kind="stable")
++    ids, dist = ids[order], dist[order]
++    _, first = np.unique(ids, return_index=True)
++    keep = np.sort(first)[:k]
++    out = np.full(k, -1, dtype=np.int32)
++    out[:len(keep)] = ids[keep]
++    return out
++
++
++class Events:
++    """Inserts and deletes in time order; events(i) are those scheduled at or before request i."""
++
++    def __init__(self, prep, kind, schedule):
++        dc = np.load(Path(prep) / f"data_{kind}.npz")
++        n = len(dc["ins_ids"])
++        if schedule == "burst":
++            t_ins = t_del = np.full(n, int(dc["burst_at"]))
++        else:
++            t_ins, t_del = dc["ins_t"], dc["del_t"]
++        t = np.r_[t_ins, t_del]
++        order = np.argsort(t, kind="stable")
++        self.t = t[order]
++        self.id = np.r_[dc["ins_ids"], dc["del_ids"]][order]
++        self.insert = np.r_[np.ones(n, bool), np.zeros(n, bool)][order]
++        self.initial = dc["initial"].astype(bool)
++        self.next = 0
++
++    def upto(self, i):
++        stop = int(np.searchsorted(self.t, i, side="right"))
++        lo, self.next = self.next, max(self.next, stop)
++        return self.id[lo:self.next], self.insert[lo:self.next]
++
++    def next_time(self):
++        return int(self.t[self.next]) if self.next < len(self.t) else None
++
++
++def exact_top(rank, present, k):
++    """Top k of the union ranking rank (rows of ids, -1 padded) among present ids."""
++    out = np.full((len(rank), k), -1, dtype=np.int32)
++    for r, row in enumerate(rank):
++        row = row[row >= 0]
++        row = row[present[row]][:k]
++        out[r, :len(row)] = row
++    return out
++
++
++def recall_at(truth, ans, k):
++    return float(np.mean([np.intersect1d(t[:k][t[:k] >= 0], a[:k]).size / k for t, a in zip(truth, ans)]))
++
++
++def exact_dist(table, ids, query):
++    """Squared L2 distance of query to the stored vectors of ids (inf for -1)."""
++    ids = np.asarray(ids)
++    ok = ids >= 0
++    x = np.asarray(table[np.where(ok, ids, 0)], dtype=np.float32)
++    d = ((x - np.asarray(query, dtype=np.float32)) ** 2).sum(1)
++    return np.where(ok, d, INF).astype(np.float32)
++
++
++def check_distances(name, ids, dist, table, query, tol=1e-3):
++    """The merge compares distances of two indexes: stop if one of them is not the exact distance."""
++    ok = (np.asarray(ids) >= 0) & np.isfinite(dist)
++    if not ok.any():
++        return 0.0
++    ref = exact_dist(table, np.asarray(ids)[ok], query)
++    err = float(np.max(np.abs(ref - np.asarray(dist)[ok]) / np.maximum(ref, 1e-9)))
++    if err > tol:
++        raise SystemExit(f"{name}: returned distances differ from the exact ones (relative error {err:.2g}); use --recompute")
++    return err
++
++
++def cached_search(static, queries, k, L, cache):
++    """static(queries, k, L); with a cache folder the result is kept on disk and reused by later calls."""
++    if cache is None:
++        return static(queries, k, L)
++    digest = hashlib.sha1(np.ascontiguousarray(queries).tobytes()).hexdigest()[:12]
++    path = Path(cache) / f"static_k{k}_L{L}_n{len(queries)}_{digest}.npz"
++    if path.exists():
++        with np.load(path) as z:
++            return z["ids"], z["dist"]
++    ids, dist = static(queries, k, L)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_suffix(".tmp.npz")
++    np.savez(tmp, ids=ids, dist=dist)
++    tmp.replace(path)
++    return ids, dist
++
++
++def static_lists(static, queries, margin, widths, search_list, cache=None):
++    """Static answer and deep lists per unique query. When search_list covers the deep margin both passes use the same
++    list size, so the answer list is the prefix of the deep one and a single search serves both."""
++    k_ans, k_deep = widths
++    if search_list >= margin[k_deep]:
++        ids, dist = cached_search(static, queries, margin[k_deep], search_list, cache)
++        return {k_deep: (ids, dist), k_ans: (ids[:, :margin[k_ans]], dist[:, :margin[k_ans]])}
++    return {k: cached_search(static, queries, margin[k], max(search_list, k_deep if k == k_deep else 0), cache)
++            for k in (k_ans, k_deep)}
++
++
++def label_stream(stream, q, events, static, dyn, widths, search_list, rank=None, recall_every=5000,
++                 recall_k=10, on_recall=None, table=None, recompute=False, sim_batch=1, warmup=0, static_cache=None):
++    """Answer and deep list of the combined backend at every request, in stream order.
++
++    static(queries, k, L) / dyn.search(queries, k, L) -> (global ids, distances); dyn.insert(ids), dyn.delete(ids);
++    dyn.size counts live inserted vectors. static results are bulk-computed once per unique query and re-filtered
++    against the delete set at each request; a request left with fewer candidates than asked is searched again with
++    a doubled list. rank: union ranking for the recall series against the exact top-10 of the current database.
++    table (vectors): with recompute, merge on exact distances from it; else the first request of each source is
++    checked to return exact distances.
++    sim_batch, warmup: the simulator applies database changes once per batch start (events scheduled up to that request) and
++    serves the whole batch from that state; with sim_batch > 1 the labels use the same state, so a request never sees a change
++    its cache has not yet applied, and repeated queries in a batch get the same label. sim_batch = 1: state at every request."""
++    k_ans, k_deep = widths
++    stream = np.asarray(stream, dtype=np.int64)
++    n = len(stream)
++    present = events.initial.copy()
++    deleted = ~present
++    uq, inv = np.unique(stream, return_inverse=True)
++    margin = {k: k + max(8, k // 2) for k in (k_ans, k_deep)}
++    big = static_lists(static, q[uq], margin, widths, search_list, static_cache)
++    answer = np.full((n, k_ans), -1, dtype=np.int32)
++    deep = np.full((n, k_deep), -1, dtype=np.int32)
++    checked = set()
++    series, stats = {}, {"static_researched": 0, "update_s": 0.0, "search_s": 0.0, "inserts": 0, "deletes": 0}
++    i = 0
++    while i < n:
++        t0 = time.perf_counter()
++        if sim_batch == 1:
++            at, end = i, None
++        elif i < warmup:
++            at, end = -1, warmup
++        else:
++            at = warmup + (i - warmup) // sim_batch * sim_batch
++            end = at + sim_batch
++        ids, ins = events.upto(at)
++        if len(ids):
++            add, rem = ids[ins], ids[~ins]
++            if len(add):
++                dyn.insert(add)
++                present[add] = True
++                deleted[add] = False
++            if len(rem):
++                dyn.delete(rem)
++                present[rem] = False
++                deleted[rem] = True
++            stats["inserts"] += int(len(add))
++            stats["deletes"] += int(len(rem))
++        stats["update_s"] += time.perf_counter() - t0
++        if end is None:
++            nxt = events.next_time()
++            j = n if nxt is None else min(n, max(i + 1, nxt))
++        else:
++            j = min(n, end)
++        t0 = time.perf_counter()
++        batch = np.arange(i, j)
++        qs = q[stream[batch]]
++        d = {}
++        for k, L in ((k_ans, search_list), (k_deep, max(search_list, k_deep))):
++            d[k] = dyn.search(qs, margin[k], L) if dyn.size else (np.full((len(qs), 1), -1), np.full((len(qs), 1), INF))
++        for r, pos in enumerate(batch):
++            for k, out in ((k_ans, answer), (k_deep, deep)):
++                sid, sdist = big[k][0][inv[pos]], big[k][1][inv[pos]]
++                did, ddist = d[k][0][r], d[k][1][r]
++                if table is not None:
++                    query = q[stream[pos]]
++                    if recompute:
++                        sdist, ddist = exact_dist(table, sid, query), exact_dist(table, did, query)
++                    else:
++                        for name, ids_, dist_ in (("static", sid, sdist), ("dynamic", did, ddist)):
++                            if name not in checked and (np.asarray(ids_) >= 0).any():
++                                stats[f"{name}_distance_error"] = check_distances(name, ids_, dist_, table, query)
++                                checked.add(name)
++                out[pos] = _row(sid, sdist, did, ddist, deleted, k, static, q[stream[pos]], L_of(k, search_list, k_deep),
++                                margin[k], stats)
++        stats["search_s"] += time.perf_counter() - t0
++        for pos in batch:
++            if rank is not None and pos % recall_every == 0:
++                truth = exact_top(rank[stream[pos:pos + 1]], present, recall_k)
++                series[int(pos)] = recall_at(truth, answer[pos:pos + 1], recall_k)
++                if on_recall is not None:
++                    on_recall(int(pos), series[int(pos)])
++        i = j
++    stats["recall_series"] = series
++    return answer, deep, stats
++
++
++def L_of(k, search_list, k_deep):
++    return max(search_list, k_deep) if k == k_deep else search_list
++
++
++def _row(sid, sdist, did, ddist, deleted, k, static, query, L, size, stats):
++    sid = np.asarray(sid)
++    valid = (sid >= 0) & ~deleted[np.where(sid >= 0, sid, 0)]
++    while valid.sum() < k and size < deleted.size:
++        size *= 2
++        sid, sdist = (a[0] for a in static(query[None], size, L))
++        stats["static_researched"] += 1
++        valid = (sid >= 0) & ~deleted[np.where(sid >= 0, sid, 0)]
++    return merge(sid, sdist, np.asarray(did), np.asarray(ddist), deleted, k)
++
++
++class BruteIndex:
++    """Exact stand-in for either index (tests and the synthetic check): a set of ids over a vector table."""
++
++    def __init__(self, table, ids):
++        self.table = np.asarray(table, dtype=np.float32)
++        self.ids = np.asarray(ids, dtype=np.int64)
++        self.live = np.ones(len(self.ids), bool)
++
++    @property
++    def size(self):
++        return int(self.live.sum())
++
++    def insert(self, ids):
++        self.ids = np.r_[self.ids, ids]
++        self.live = np.r_[self.live, np.ones(len(ids), bool)]
++
++    def delete(self, ids):
++        self.live &= ~np.isin(self.ids, ids)
++
++    def search(self, queries, k, L=None):
++        ids = self.ids[self.live]
++        x = self.table[ids]
++        queries = np.asarray(queries, dtype=np.float32)
++        d = (queries ** 2).sum(1)[:, None] - 2 * queries @ x.T + (x ** 2).sum(1)[None]
++        kk = min(k, len(ids))
++        part = np.argsort(d, axis=1, kind="stable")[:, :kk]
++        out_i = np.full((len(queries), k), -1, dtype=np.int64)
++        out_d = np.full((len(queries), k), INF, dtype=np.float32)
++        out_i[:, :kk] = ids[part]
++        out_d[:, :kk] = np.take_along_axis(d, part, 1)
++        return out_i, out_d
++
++    def __call__(self, queries, k, L=None):
++        return self.search(queries, k, L)
++
++
++def rss_mb():
++    try:
++        pages = int(Path("/proc/self/statm").read_text().split()[1])
++        return pages * 4096 / 2 ** 20
++    except OSError:
++        return 0.0
++
++
++class DiskStatic:
++    def __init__(self, folder, base_ids, dtype, threads, beam=32):
++        from simulations.approximate_hits.diskann_aio import open_disk_index
++        self.ix = open_disk_index(max_wait=3600, index_directory=str(folder), num_threads=threads, num_nodes_to_cache=0,
++                                  index_prefix="ann")
++        self.base_ids, self.dtype, self.threads, self.beam = base_ids, dtype, threads, beam
++
++    def __call__(self, queries, k, L):
++        x = np.ascontiguousarray(np.asarray(queries).astype(self.dtype))
++        ids, dist = self.ix.batch_search(x, k_neighbors=k, complexity=max(L, k), beam_width=self.beam, num_threads=self.threads)
++        ok = ids < len(self.base_ids)
++        out = np.where(ok, self.base_ids[np.where(ok, ids, 0)], -1).astype(np.int64)
++        return out, np.where(ok, dist, INF).astype(np.float32)
++
++
++class DiskDynamic:
++    """In-memory FreshVamana index; tags are database id + 1 (0 is not a valid tag)."""
++
++    def __init__(self, table, dim, max_vectors, R, L, threads):
++        import diskannpy
++        self.ix = diskannpy.DynamicMemoryIndex(distance_metric="l2", vector_dtype=np.float32, dimensions=dim,
++                                               max_vectors=max_vectors + 16, complexity=L, graph_degree=R,
++                                               num_threads=threads)
++        self.table, self.threads, self.size, self.members = table, threads, 0, set()
++        self.single_s = []
++
++    def insert(self, ids):
++        x = np.ascontiguousarray(np.asarray(self.table[np.asarray(ids)], dtype=np.float32))
++        tags = (np.asarray(ids) + 1).astype(np.uint32)
++        timed = min(len(ids), 200)
++        if len(ids) - timed >= 64:
++            self.ix.batch_insert(x[:-timed], tags[:-timed], num_threads=self.threads)
++            x, tags = x[-timed:], tags[-timed:]
++        for v, t in zip(x, tags):
++            t0 = time.perf_counter()
++            self.ix.insert(v, t)
++            self.single_s.append(time.perf_counter() - t0)
++        self.members.update(int(i) for i in ids)
++        self.size += len(ids)
++
++    def delete(self, ids):
++        for i in ids:
++            if int(i) in self.members:
++                self.ix.mark_deleted(np.uint32(int(i) + 1))
++                self.members.discard(int(i))
++                self.size -= 1
++
++    def search(self, queries, k, L):
++        x = np.ascontiguousarray(np.asarray(queries, dtype=np.float32))
++        r = self.ix.batch_search(x, k_neighbors=k, complexity=max(L, k), num_threads=self.threads)
++        ids, dist = np.asarray(r[0]).astype(np.int64), np.asarray(r[1]).astype(np.float32)
++        ok = (ids > 0) & (ids <= len(self.table))
++        return np.where(ok, ids - 1, -1), np.where(ok, dist, INF)
++
++
++def load_world(prep, schedule, kind="shell"):
++    from simulations.approximate_hits.prep_io import load_prep
++    prep = Path(prep)
++    db, q, _, _ = load_prep(prep, native=True)
++    events = Events(prep, kind, schedule)
++    topU = np.load(prep / "topU1000.npy")
++    extra = np.load(prep / f"rank_extra_{kind}.npz")
++    width = extra["rows"].shape[1] if len(extra["flagged"]) else topU.shape[1]
++    rank = np.full((len(topU), width), -1, dtype=np.int32)
++    rank[:, :topU.shape[1]] = topU
++    if len(extra["flagged"]):
++        rank[extra["flagged"]] = extra["rows"]
++    return db, q, events, rank
++
++
++def family(prep):
++    name = Path(prep).name
++    return next(f for f in GRAPH if name.startswith(f))
++
++
++def build(a):
++    import diskannpy
++    db, q, events, rank = load_world(a.prep, a.schedule)
++    R, L, pq = GRAPH[family(a.prep)]
++    pq = a.pq_bytes or pq
++    work = Path(a.work)
++    (work / "static").mkdir(parents=True, exist_ok=True)
++    base_ids = np.flatnonzero(events.initial).astype(np.int64)
++    np.save(work / "static" / "base_ids.npy", base_ids)
++    data = np.ascontiguousarray(db[base_ids])
++    t0 = time.time()
++    diskannpy.build_disk_index(data=data, distance_metric="l2", index_directory=str(work / "static"), complexity=L,
++                               graph_degree=R, search_memory_maximum=pq * len(base_ids) / 1e9,
++                               build_memory_maximum=a.build_gb, num_threads=a.threads, pq_disk_bytes=0, index_prefix="ann")
++    (work / "static" / "pq.json").write_text(json.dumps({"pq_bytes": pq}))
++    (work / "build.json").write_text(json.dumps({"n_base": int(len(base_ids)), "R": R, "L": L, "pq_bytes": pq,
++                                                 "build_s": time.time() - t0, "build_gb": a.build_gb}, indent=1))
++    logger.info(f"built {len(base_ids)} vectors in {time.time() - t0:.0f} s")
++
++
++def tune_list(static, q, rank, present, target, rng_seed=1, n=5000, start=0):
++    rng = np.random.default_rng(rng_seed)
++    pick = rng.choice(len(q), min(n, len(q)), replace=False)
++    truth = exact_top(rank[pick], present, 10)
++    curve = {}
++    for L in [g for g in GRID if g >= start]:
++        ids, _ = static(q[pick], 10, L)
++        curve[L] = recall_at(truth, ids, 10)
++        logger.info(f"L {L}: recall@10 {curve[L]:.4f}")
++        if curve[L] >= target:
++            return L, curve
++    raise SystemExit("target recall not reached on the initial database")
++
++
++def labels(a):
++    db, q, events, rank = load_world(a.prep, a.schedule)
++    R, L, _ = GRAPH[family(a.prep)]
++    work, out = Path(a.work), Path(a.out)
++    out.mkdir(parents=True, exist_ok=True)
++    base_ids = np.load(work / "static" / "base_ids.npy")
++    dtype = db.dtype if db.dtype in (np.int8, np.uint8) else np.float32
++    static = DiskStatic(work / "static", base_ids, dtype, a.threads)
++    full = np.asarray(np.load(Path(a.prep) / "streams.npz")[a.stream], dtype=np.int64)
++    a.sim_warmup = a.sim_warmup if a.sim_warmup is not None else min(20000, len(full) // 5)
++    stream = full[:a.max_requests]
++    sl, curve = tune_list(static, q, rank, events.initial, a.target, start=a.tune_from)
++    n_ins = int(events.insert.sum())
++    rss0 = rss_mb()
++    dyn = DiskDynamic(db, db.shape[1], n_ins, R, L, a.threads)
++    series = {}
++
++    def show(pos, r):
++        print(f"recall@10 at request {pos}: {r:.4f}", flush=True)
++
++    ans, deep, stats = label_stream(stream, q, events, static, dyn, (a.answer_width, a.deep_width), sl, rank=rank,
++                                    recall_every=a.recall_every, on_recall=show, table=db,
++                                    recompute=a.recompute, sim_batch=a.sim_batch, warmup=a.sim_warmup,
++                                    static_cache=work / "static_cache")
++    series = stats.pop("recall_series")
++    rec = {"series": {str(k): v for k, v in series.items()}, "mean": float(np.mean(list(series.values()))),
++           "min": float(min(series.values())), "every": a.recall_every, "floor": RECALL_FLOOR}
++    np.save(out / "ids.npy", stream.astype(np.int64))
++    np.save(out / "answer.npy", ans)
++    np.save(out / "deep.npy", deep)
++    meta = {"n": int(len(stream)), "answer_width": a.answer_width, "deep_width": a.deep_width, "search_list": sl,
++            "tune_curve": {str(k): v for k, v in curve.items()}, "schedule": a.schedule, "sim_batch": a.sim_batch, "sim_warmup": a.sim_warmup, "recall": rec,
++            "dynamic_index": {"vectors": int(dyn.size), "inserted": int(n_ins), "R": R, "L": L,
++                              "rss_mb_after": rss_mb(), "rss_mb_before": rss0,
++                              "bytes_estimate": int(n_ins * (db.shape[1] * 4 + R * 4))},
++            "insert_single_us": {"n": len(dyn.single_s), "mean": 1e6 * float(np.mean(dyn.single_s)),
++                                 "p50": 1e6 * float(np.median(dyn.single_s))},
++            "stats": stats, "base": json.loads((work / "build.json").read_text())}
++    (out / "labels.json").write_text(json.dumps(meta, indent=1))
++    logger.info(f"labels written to {out}: recall mean {rec['mean']:.4f} min {rec['min']:.4f}")
++    if rec["min"] < RECALL_FLOOR:
++        logger.warning(f"single-request points reach {rec['min']:.2f}; the A6 rule is the block mean (recall_recheck.py)")
++
++
++def selftest(a):
++    """Real diskannpy on a small synthetic database: no deleted ids, inserted points found, recall against exact."""
++    import tempfile
++    import diskannpy
++    rng = np.random.default_rng(0)
++    n, d, ni = 6000, 16, 1500
++    table = rng.normal(size=(n + ni, d)).astype(np.float32)
++    initial = np.zeros(n + ni, bool)
++    initial[:n] = True
++    dele = rng.choice(n, 800, replace=False)
++
++    class Ev(Events):
++        def __init__(self):
++            self.initial = initial
++            self.t = np.r_[np.full(ni, 100), np.full(len(dele), 100)]
++            self.id = np.r_[np.arange(n, n + ni), dele]
++            self.insert = np.r_[np.ones(ni, bool), np.zeros(len(dele), bool)]
++            self.next = 0
++
++    ev = Ev()
++    with tempfile.TemporaryDirectory() as tmp:
++        diskannpy.build_disk_index(data=table[:n], distance_metric="l2", index_directory=tmp, complexity=64, graph_degree=32,
++                                   search_memory_maximum=0.01, build_memory_maximum=2, num_threads=2, pq_disk_bytes=0,
++                                   index_prefix="ann")
++        static = DiskStatic(tmp, np.arange(n), np.float32, 2)
++        dyn = DiskDynamic(table, d, ni, 32, 64, 2)
++        q = rng.normal(size=(200, d)).astype(np.float32)
++        stream = np.arange(200)
++        ans, deep, stats = label_stream(stream, q, ev, static, dyn, (20, 60), 64, table=table)
++    live = initial.copy()
++    live[dele] = False
++    live[n:] = True
++    assert not np.isin(ans[100:], dele).any() and not np.isin(deep[100:], dele).any()
++    assert (ans >= 0).all() and (deep >= 0).all()
++    exact = BruteIndex(table, np.flatnonzero(live))
++    truth = exact.search(q[100:], 10)[0]
++    r = recall_at(truth, ans[100:], 10)
++    logger.info(f"selftest recall@10 {r:.3f}, {stats}")
++    assert r > 0.85, r
++    print("selftest ok")
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("phase", choices=["build", "labels", "selftest"])
++    ap.add_argument("--prep")
++    ap.add_argument("--work")
++    ap.add_argument("--out")
++    ap.add_argument("--schedule", choices=["burst", "gradual"], default="burst")
++    ap.add_argument("--stream", default="trace")
++    ap.add_argument("--threads", type=int, default=32)
++    ap.add_argument("--build-gb", type=int, default=90)
++    ap.add_argument("--pq-bytes", type=int, default=0)
++    ap.add_argument("--target", type=float, default=0.95)
++    ap.add_argument("--tune-from", type=int, default=0, help="skip grid values below this search list")
++    ap.add_argument("--answer-width", type=int, default=20)
++    ap.add_argument("--deep-width", type=int, default=120)
++    ap.add_argument("--recall-every", type=int, default=5000)
++    ap.add_argument("--sim-batch", type=int, default=1, help="1: state at every request (--deliver-updates request); n > 1: state at the start of each simulator batch of n")
++    ap.add_argument("--sim-warmup", type=int, default=None, help="simulator --warmup (default min(20000, stream / 5))")
++    ap.add_argument("--recompute", action="store_true", help="merge on exact distances from the stored vectors")
++    ap.add_argument("--max-requests", type=int, default=None)
++    a = ap.parse_args()
++    {"build": build, "labels": labels, "selftest": selftest}[a.phase](a)
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null
++++ b/simulations/approximate_hits/grid_check.py
+@@ -0,0 +1,45 @@
++#!/usr/bin/env python3
++"""Recall@10 of a disk index on the headline request sample (workload_recall.py) at the given lists and beams.
++
++  PYTHONPATH=. .venv-ann/bin/python simulations/approximate_hits/grid_check.py --index-dir DIR \
++      --preps results/online/spacev-aker-0.6 results/online/spacev-aker-0.99 --out out.json
++"""
++import argparse
++import json
++from pathlib import Path
++
++import numpy as np
++
++from simulations.approximate_hits.diskann_aio import open_disk_index
++from simulations.approximate_hits.scale_backend import request_sample, recall
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--index-dir", required=True)
++    ap.add_argument("--preps", nargs="+", required=True)
++    ap.add_argument("--lists", type=int, nargs="+", default=[32, 64, 80, 96, 100, 128])
++    ap.add_argument("--beams", type=int, nargs="+", default=[16, 32])
++    ap.add_argument("--threads", type=int, default=24)
++    ap.add_argument("--out", required=True)
++    a = ap.parse_args()
++    ix = open_disk_index(max_wait=3600, index_directory=a.index_dir, num_threads=a.threads, num_nodes_to_cache=0,
++                         index_prefix="ann")
++    res = {}
++    for prep in map(Path, a.preps):
++        xs = np.load(prep / "q.npy").astype(np.int8)
++        truth = np.load(prep / "top500.npy", mmap_mode="r")
++        _, req = request_sample(prep)
++        table = {}
++        for beam in a.beams:
++            for L in a.lists:
++                ids, _ = ix.batch_search(np.ascontiguousarray(xs[req]), k_neighbors=10, complexity=L, beam_width=beam,
++                                         num_threads=a.threads)
++                table[f"L{L}_W{beam}"] = recall(np.asarray(truth[req, :10]), ids.astype(np.int64), 10)
++                print(prep.name, L, beam, table[f"L{L}_W{beam}"], flush=True)
++        res[prep.name] = {"distinct_requests": int(len(np.unique(req))), "recall": table}
++    Path(a.out).write_text(json.dumps(res, indent=1))
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null
++++ b/simulations/approximate_hits/insert_pairs.py
+@@ -0,0 +1,202 @@
++"""Read-only count of (insert, ball) pairs at a large insert batch: the simulator's brute-force check against every entry
++center (Sim._insert_into_rows) against ReCal's center-graph lookup (CoreCache._apply_inserts), on the same state. Also follows the
++brute-only pairs: whether they ever enter a cached list and whether a re-added entry copies one. Hooks only; no cache file is edited.
++Usage: insert_pairs.py <online_sim.py arguments> (writes insert_pairs.json next to --out)."""
++import json
++import sys
++from pathlib import Path
++
++import numpy as np
++
++from simulations.approximate_hits import core_cache as cc
++from simulations.approximate_hits import online_sim as osim
++
++S = {"min": 100000, "burst": False, "bf": None, "bo": {}, "stats": {}, "readds": [], "removed": set(), "sim": None}
++
++
++def reset():
++    S.update(burst=False, bf=None, bo={}, stats={}, readds=[], removed=set(), sim=None)
++    for k in ("acc", "why", "order", "ins", "lists_before"):
++        S.pop(k, None)
++
++
++def brute_pairs(sim, ins):
++    """(insert index, entry center, position in the entry's stored row, ball size) of every pair the brute force finds."""
++    cache, D = sim.cache, sim.D
++    cs = np.fromiter(cache.entries.keys(), dtype=np.int64, count=len(cache.entries))
++    C = np.ascontiguousarray(np.asarray(D["q"][cs], np.float32))
++    c_sq = (C * C).sum(axis=1)
++    edge, drs = np.empty(len(cs), np.float32), {}
++    for k, c in enumerate(cs.tolist()):
++        row = D["rank"][c]
++        ok = row >= 0
++        d = ((np.asarray(D["db"][np.where(ok, row, 0)], np.float32) - D["q"][c]) ** 2).sum(axis=1)
++        drs[c] = np.where(ok, d, np.inf).astype(np.float32)
++        edge[k] = drs[c][min(cache.geo[c][1], len(row)) - 1]
++    out = []
++    chunk = max(256, min(8192, int(3e7 // len(cs))))
++    for lo in range(0, len(ins), chunk):
++        X = np.ascontiguousarray(np.asarray(D["db"][ins[lo:lo + chunk]], np.float32))
++        d = osim.sq_dist(X, C, c_sq)
++        ii, jj = np.nonzero(d <= edge[None, :])
++        for i, j in zip(ii.tolist(), jj.tolist()):
++            c = int(cs[j])
++            pos = int(np.searchsorted(drs[c], d[i, j], side="left"))
++            out.append((lo + i, c, pos, int(cache.geo[c][0]), float(d[i, j]), float(edge[j])))
++    return out
++
++
++def graph_pairs(cache, ins, wanted):
++    """The accepted pairs of CoreCache._apply_inserts, replayed on copies; classifies the wanted (brute) pairs it rejects."""
++    cs = np.fromiter(cache._lists.keys(), dtype=np.int64, count=len(cache._lists))
++    C = np.asarray(cache._q[cs], np.float32)
++    lists = {int(c): cache._lists[int(c)]["L"].copy() for c in cs}
++    nbs = {int(c): cache._lists[int(c)]["nb"] for c in cs}
++    outer = np.array([cache._radius_to(int(c), lists[int(c)][-1]) if len(lists[int(c)]) else -1.0 for c in cs])
++    row_of = {int(c): i for i, c in enumerate(cs)}
++    acc, why = [], {}
++    for k, v in enumerate(ins.tolist()):
++        x = np.asarray(cache._db[v], np.float32)
++        found = cache.core.center_search(x, cache.insert_m, cache.insert_ef)
++        idx = np.array([row_of[c] for c in found if c in row_of], dtype=np.int64)
++        if not len(idx):
++            for c in wanted.get(k, ()):
++                why[(k, c)] = "graph_miss"
++            continue
++        d = np.sqrt(((C[idx] - x) ** 2).sum(axis=1))
++        ok = d <= outer[idx]
++        done = set()
++        for i, dv in zip(idx[ok].tolist(), d[ok].tolist()):
++            c = int(cs[i])
++            L = lists[c]
++            diff = np.asarray(cache._db[L], np.float32) - np.asarray(cache._q[c], np.float32)
++            dl = np.sqrt((diff ** 2).sum(axis=1))
++            pos = int(np.searchsorted(dl, dv, side="right"))
++            acc.append((k, c, pos, nbs[c]))
++            done.add(c)
++            L = np.insert(L, pos, v)[:cache.R]
++            lists[c] = L
++            nbs[c] = min(cache.entries[c], len(L))
++            outer[i] = cache._radius_to(c, L[-1])
++        for c in wanted.get(k, ()):
++            if c in done:
++                continue
++            j = row_of.get(c)
++            if c not in set(found):
++                why[(k, c)] = "graph_miss"
++            else:
++                why[(k, c)] = "edge" if j is not None else "not_in_lists"
++    return acc, why
++
++
++def install(min_burst=100000):
++    S["min"] = min_burst
++    orig_rows, orig_apply = osim.Sim._insert_into_rows, cc.CoreCache._apply_inserts
++    orig_init, orig_events = cc.CoreCache._init_list, osim.Sim.apply_events
++    orig_remove = cc.CoreCache.remove
++
++    def rows(self, ins):
++        if len(ins) >= S["min"] and not S["burst"]:
++            S["bf"] = brute_pairs(self, np.asarray(ins))
++            S["ins"] = np.asarray(ins).copy()
++        return orig_rows(self, ins)
++
++    def apply(self, ins, touched, shrink):
++        if S["bf"] is not None and not S["burst"] and len(ins) >= S["min"]:
++            order = {int(v): k for k, v in enumerate(np.asarray(ins).tolist())}
++            wanted = {}
++            for i, c, *_ in S["bf"]:
++                k = order.get(int(S["ins"][i]))
++                if k is not None:
++                    wanted.setdefault(k, []).append(c)
++            S["acc"], S["why"] = graph_pairs(self, np.asarray(ins), wanted)
++            S["order"] = order
++            S["lists_before"] = {c: len(e["L"]) for c, e in self._lists.items()}
++        return orig_apply(self, ins, touched, shrink)
++
++    def events(self, s):
++        n = orig_events(self, s)
++        if S["bf"] is not None and not S["burst"] and "acc" in S:
++            S["burst"] = True
++            S["sim"] = self
++            finish_burst(self)
++        return n
++
++    def init_list(self, c):
++        orig_init(self, c)
++        if S["burst"] and int(c) in S["removed"]:
++            bo = S["bo"].get(int(c), set())
++            e = self._lists[int(c)]
++            hit = [(int(v), p < e["nb"]) for p, v in enumerate(e["L"].tolist()) if v in bo]
++            S["readds"].append({"c": int(c), "bo_pairs": len(bo), "copied": len(hit),
++                                "copied_in_ball": sum(b for _, b in hit)})
++        S["removed"].discard(int(c))
++
++    def remove(self, c):
++        S["removed"].add(int(c))
++        return orig_remove(self, c)
++
++    osim.Sim._insert_into_rows, cc.CoreCache._apply_inserts, cc.CoreCache._init_list = rows, apply, init_list
++    osim.Sim.apply_events, cc.CoreCache.remove = events, remove
++
++
++def finish_burst(sim):
++    ins = S["ins"]
++    acc = {(k, c) for k, c, *_ in S["acc"]}
++    order_inv = {k: int(v) for v, k in S["order"].items()}
++    brute = {(S["order"][int(ins[i])], c): (pos, nb, d, e) for i, c, pos, nb, d, e in S["bf"]}
++    only = {p: v for p, v in brute.items() if p not in acc}
++    both = len(brute) - len(only)
++    ball = lambda pos, nb: pos < nb
++    cause = {}
++    for p in only:
++        cause[S["why"].get(p, "other")] = cause.get(S["why"].get(p, "other"), 0) + 1
++    ins_with_only = len({k for k, _ in only})
++    cache = sim.cache
++    in_lists = in_parts = 0
++    for (k, c), (pos, nb, d, e) in only.items():
++        v = order_inv[k]
++        S["bo"].setdefault(c, set()).add(v)
++        if c in cache._lists and v in set(cache._lists[c]["L"].tolist()):
++            in_lists += 1
++        parts = cache._parts.get(int(c))
++        if parts is not None and (v in set(parts[0].tolist()) or v in set(parts[1].tolist())):
++            in_parts += 1
++    S["stats"] = {
++        "inserts": int(len(ins)), "entries": len(cache.entries),
++        "brute_pairs": len(brute), "graph_pairs": len(S["acc"]), "both": both, "brute_only": len(only),
++        "graph_only": len({(k, c) for k, c, *_ in S["acc"]} - set(brute)),
++        "inserts_with_brute_only": ins_with_only, "share_inserts_with_brute_only": ins_with_only / max(len(ins), 1),
++        "brute_ball": sum(ball(p, n) for p, n, *_ in brute.values()),
++        "brute_shell": sum(not ball(p, n) for p, n, *_ in brute.values()),
++        "graph_ball": sum(ball(p, n) for _, _, p, n in S["acc"]),
++        "graph_shell": sum(not ball(p, n) for _, _, p, n in S["acc"]),
++        "brute_only_ball": sum(ball(p, n) for p, n, *_ in only.values()),
++        "brute_only_shell": sum(not ball(p, n) for p, n, *_ in only.values()),
++        "brute_only_cause": cause,
++        "brute_only_in_lists_after_burst": in_lists, "brute_only_in_parts_after_burst": in_parts,
++    }
++
++
++def report(path):
++    st = dict(S["stats"])
++    ra = S["readds"]
++    st["readds_after_burst"] = len(ra)
++    st["readds_with_brute_only_pairs"] = sum(1 for r in ra if r["bo_pairs"])
++    st["readds_copying_brute_only"] = sum(1 for r in ra if r["copied"])
++    st["brute_only_copied_total"] = sum(r["copied"] for r in ra)
++    st["brute_only_copied_in_ball"] = sum(r["copied_in_ball"] for r in ra)
++    Path(path).write_text(json.dumps(st, indent=1))
++    print(json.dumps(st, indent=1))
++
++
++def main():
++    out = sys.argv[sys.argv.index("--out") + 1]
++    install()
++    osim.main()
++    report(Path(out) / "insert_pairs.json")
++
++
++if __name__ == "__main__":
++    sys.path.insert(0, str(Path(__file__).parent.parent.parent))
++    main()
+--- a/simulations/approximate_hits/online_sim.py
++++ b/simulations/approximate_hits/online_sim.py
+@@ -620,6 +620,53 @@
+     if spec.startswith("every:") and spec[6:].isdigit() and int(spec[6:]) > 0:
+         return "every", int(spec[6:])
+     raise SystemExit(f"--refit: none | after-stop | every:N, not {spec!r}")
++
++
++class UpdateTimers:
++    """CPU seconds per update step, exclusive of nested timed steps. Logging only."""
++
++    def __init__(self):
++        self.t = {}
++        self.n_ins = 0
++        self.n_del = 0
++        self._kids = []
++        self.in_insert = False
++
++    def step(self, name):
++        return _TimedStep(self, name)
++
++    def wrap(self, obj, method, name):
++        fn = getattr(obj, method)
++
++        def timed(*args, **kwargs):
++            with self.step(name() if callable(name) else name):
++                return fn(*args, **kwargs)
++
++        setattr(obj, method, timed)
++
++    def take(self):
++        out = {k: round(v, 6) for k, v in self.t.items()}
++        out.update(n_ins=self.n_ins, n_del=self.n_del)
++        self.t, self.n_ins, self.n_del = {}, 0, 0
++        return out
++
++
++class _TimedStep:
++    def __init__(self, timers, name):
++        self.timers, self.name = timers, name
++
++    def __enter__(self):
++        import time as _t
++        self.c0 = _t.process_time()
++        self.timers._kids.append(0.0)
++
++    def __exit__(self, *exc):
++        import time as _t
++        total = _t.process_time() - self.c0
++        kids = self.timers._kids.pop()
++        self.timers.t[self.name] = self.timers.t.get(self.name, 0.0) + total - kids
++        if self.timers._kids:
++            self.timers._kids[-1] += total
+ 
+ 
+ class Sim:
+@@ -728,7 +775,7 @@
+         self.audits = [r for r in self.audits if r[0] > ws]
+         self.n_checks = 0
+         if getattr(a, "alarm_mode", "audit") == "hold":
+-            self.hold_until = max(t + a.batch, getattr(self, "_owed_hold", 0))      # a debt pause still owed is not cut short
++            self.hold_until = t + a.batch
+         else:
+             self.defer_cal_until = t + a.batch
+         if getattr(a, "og_every", 0) and self.ref:
+@@ -751,37 +798,16 @@
+         hi = getattr(self.a, "debt_max_aim", 0.99)
+         return self.T + (hi - self.T) * min(getattr(self, "debt", 0.0) / B, 1.0)
+ 
+-    def debt_pause_end(self, t, debt, stop_pos):
+-        """First stream position that may serve again after a debt stop at stop_pos, in the batch that ends at t: today's end (the
+-        rest of that batch and one more batch) or, if later, the end of the pause that covers debt / (1 - T) queries. Every query of
+-        the pause goes to the backend and its recall is 1, 1 - T above the target. A pause that ends inside a batch is rounded up to
+-        the end of that batch."""
+-        end = t + self.a.batch
+-        if stop_pos is None or self.T >= 1.0:
+-            return end
+-        need = int(np.ceil(round(debt / (1.0 - self.T), 9)))
+-        if stop_pos + 1 + need > end:
+-            end = t + self.a.batch * -(-(stop_pos + 1 + need - t) // self.a.batch)
+-        return end
+-
+-    def debt_pause_rest(self, debt, done):
+-        """Queries still to pause for after a reset with this debt, when `done` queries since the debt last changed already returned
+-        the backend's answer: max(0, debt / (1 - T) - done)."""
+-        if self.T >= 1.0:
+-            return 0
+-        return max(0, int(np.ceil(round(debt / (1.0 - self.T), 9))) - int(done))
+-
+-    def debt_stop(self, t, debt=0.0, stop_pos=None):
+-        """11-27 debt technique: the measured shortfall reached the budget. The cache serves nothing in the next batch or, if the debt
+-        needs more queries to be made up, until debt_pause_end (every query is a miss, so every query is labeled), and calibration
+-        and repopulation then use only queries from after the stop; the debt restarts at zero."""
++    def debt_stop(self, t):
++        """11-27 debt technique: the measured shortfall reached the budget. The cache serves nothing in the next batch (every query is
++        a miss, so every query is labeled), and calibration and repopulation then use only queries from after the stop; the debt
++        restarts at zero."""
+         self.win_start = t
+         self.cal = [c for c in self.cal if c[0] > t]
+         self.ref = [r for r in self.ref if r[0] > t]
+         self.audits = [r for r in self.audits if r[0] > t]
+         self.n_checks = 0
+-        self.hold_until = self.debt_pause_end(t, debt, stop_pos)
+-        self._owed_hold = self.hold_until if self.hold_until > t + self.a.batch else 0
++        self.hold_until = t + self.a.batch
+         self.debt = 0.0
+         self.debt_B = None          # 11-28 --debt-auto: measured again on the labels after the stop
+         if self.refit_mode == "after-stop":
+@@ -792,8 +818,7 @@
+         while the cache served nothing. The debt only falls on audited hits, so it cannot fall while abstaining; a debt stop
+         would restart it, but none can occur. Treat this as a stop for calibration: zero the debt (the aim falls to T and the debt
+         budget is measured again) and recalibrate on the window's labels, which are all misses and so unbiased. The cache keeps
+-        its contents. Returns True when it restarted. The hitless queries since the debt last changed already returned the backend's
+-        answer; they count toward the pause for the debt, so only the rest is paused (none if they cover it)."""
++        its contents. Returns True when it restarted."""
+         if not abstained:
+             self._abstain_first = None
+             return False
+@@ -804,11 +829,6 @@
+         if min(c[0] for c in self.cal) < self._abstain_first:
+             return False
+         self.events.append({"t": int(t), "event": "abstain_restart", "debt": float(self.debt), "aim": float(self.cal_target())})
+-        rest = self.debt_pause_rest(float(self.debt), getattr(self, "_misses_since_audit", 0))
+-        if rest > 0:
+-            self.hold_until = max(getattr(self, "hold_until", 0), t + self.a.batch * -(-rest // self.a.batch))
+-            self._owed_hold = self.hold_until
+-            self.events[-1]["pause_until"] = int(self.hold_until)
+         self.debt = 0.0
+         self.debt_B = None
+         if self.refit_mode == "after-stop":
+@@ -2394,22 +2414,29 @@
+         j = int(np.searchsorted(ev["t"], s, side="right"))
+         if j <= self.ev_i:
+             return 0
++        tm = self._install_update_timers()
+         sl = slice(self.ev_i, j)
+         ins = ev["insert"][sl]
+         ids = ev["id"][sl]
+         pres = self.D["present"]
+-        pres[ids[ins]] = True
+-        pres[ids[~ins]] = False
+-        self._last_ins = np.asarray(ids[ins], dtype=np.int64)      # 11-27: for the update-cost probe (_update_probe)
++        with tm.step("sim_presence"):
++            pres[ids[ins]] = True
++            pres[ids[~ins]] = False
++            self._last_ins = np.asarray(ids[ins], dtype=np.int64)      # 11-27: for the update-cost probe (_update_probe)
+         self.ev_i = j
+         n_ins = int(ins.sum())
++        tm.n_ins += n_ins
++        tm.n_del += int(len(ins) - n_ins)
+         lists_mode = getattr(self.a, "delete_rule", "oracle") != "oracle" or getattr(self.a, "insert_check", "linear") != "linear"
+         if not lists_mode or getattr(self.a, "insert_check", "linear") == "linear":
+             self.cost["center_checks"] += n_ins * len(self.cache.entries)
+         if self.maintained:
+             self.cost["label_updates"] += n_ins * sum(len(c[4]) for c in self.cal)
++        if self.D.get("labels") is not None and n_ins:
++            self._insert_into_rows(self._last_ins)
+         if not (getattr(self.a, "no_maintain", False) and getattr(self.a, "cache_impl", "python") == "core"):
+-            self.cache.data_changed(ids)
++            with tm.step("data_changed_own"):
++                self.cache.data_changed(ids)
+             if lists_mode:
+                 st = self.cache.update_stats
+                 if getattr(self.a, "insert_check", "linear") != "linear":
+@@ -2423,9 +2450,192 @@
+         if __import__("os").environ.get("CORE_CHECK") and hasattr(self.cache, "check"):
+             logger.info(f"CORE_CHECK after updates: {self.cache.check()} cached vectors, {len(self.cache.entries)} entries, p {self.cache.p:.3f}")
+         if self.a.method == "ogreedy" and n_ins:
+-            self._trim_after_updates()
++            with tm.step("trim_after_updates"):
++                self._trim_after_updates()
+         self.cal_stale = True
+         return j - sl.start
++
++    def _install_update_timers(self):
++        """Time the cache update methods from here; the cache files stay as they are."""
++        tm = self.__dict__.setdefault("_update_timers", UpdateTimers())
++        cache = self.cache
++        if getattr(cache, "_update_timers_on", False):
++            return tm
++        for name in ("_apply_inserts", "_core_update", "_set_list_geo", "_refill"):
++            if not hasattr(cache, name):
++                continue
++            if name == "_apply_inserts":
++                inner = getattr(cache, name)
++
++                def run_inserts(*args, _inner=inner, **kwargs):
++                    tm.in_insert = True
++                    try:
++                        return _inner(*args, **kwargs)
++                    finally:
++                        tm.in_insert = False
++
++                setattr(cache, name, run_inserts)
++                tm.wrap(cache, name, "insert_handling")
++            elif name == "_refill":
++                tm.wrap(cache, name,
++                        lambda: "refill_insert" if tm.in_insert else "refill_delete")
++            else:
++                label = "core_update" if name == "_core_update" else "list_geo"
++                tm.wrap(cache, name, label)
++        cache._update_timers_on = True
++        return tm
++
++    def _insert_into_rows(self, ins):
++        """Backend labels only. An entry's stored list is the backend's answer at the time of its request, so it cannot hold a
++        vector inserted later. As in a real cache, each insert is compared with every entry center and joins the lists of
++        the entries whose outer radius (the R-th present vector, the edge of the shell) it falls inside, at its distance rank.
++        data_changed then moves the ball's farthest vector out to the shell and draws the new shell vectors' samples as
++        for any other shell vector. Rows are patched in place; the CPU time is counted in the update cost (check_cpu_s)."""
++        import time as _t
++        tm = Sim._install_update_timers(self)
++        c0 = _t.process_time()
++        rc = 0.0
++        cache, D = self.cache, self.D
++        if len(ins) and cache.entries and hasattr(cache, "geo"):
++            setup = tm.step("sim_row_setup")
++            setup.__enter__()
++            cs = np.fromiter(cache.entries.keys(), dtype=np.int64, count=len(cache.entries))
++            C = np.ascontiguousarray(np.asarray(D["q"][cs], np.float32))
++            c_sq = (C * C).sum(axis=1)
++            rows = self.__dict__.setdefault("_row_sq", {})
++            edge = np.empty(len(cs), dtype=np.float32)
++            rc0 = _t.process_time()
++            rc = 0.0
++            for i, c in enumerate(cs.tolist()):
++                row = D["rank"][c]
++                dr = rows.get(c)
++                if dr is None:
++                    r0 = _t.process_time()
++                    ok = row >= 0
++                    d = ((np.asarray(D["db"][np.where(ok, row, 0)], np.float32) - D["q"][c]) ** 2).sum(axis=1)
++                    dr = rows[c] = np.where(ok, d, np.inf).astype(np.float32)
++                    rc += _t.process_time() - r0
++                edge[i] = dr[min(cache.geo[c][1], len(row)) - 1]
++            setup.__exit__(None, None, None)
++            hits = {}
++            chunk = max(256, min(8192, int(3e7 // len(cs))))
++            for lo in range(0, len(ins), chunk):
++                with tm.step("sim_fetch_inserts"):
++                    X = np.asarray(D["db"][ins[lo:lo + chunk]], np.float32)
++                    X = np.ascontiguousarray(X)
++                with tm.step("check_distances"):
++                    d = sq_dist(X, C, c_sq)
++                    ii, jj = np.nonzero(d <= edge[None, :])
++                    for i, j in zip(ii.tolist(), jj.tolist()):
++                        found = (float(d[i, j]), int(ins[lo + i]))
++                        hits.setdefault(int(cs[j]), []).append(found)
++            patch = tm.step("list_patch")
++            patch.__enter__()
++            for c, found in hits.items():
++                row, dr = D["rank"][c], rows[c]
++                new = [(dx, x) for dx, x in sorted(found) if x not in row]
++                if not new:
++                    continue
++                pos = np.searchsorted(dr, [dx for dx, _ in new], side="left")
++                row2 = np.insert(row, pos, [x for _, x in new])
++                dr2 = np.insert(dr, pos, [dx for dx, _ in new])
++                # the list keeps its length: deleted ids and padding leave first (farthest first), then the farthest vectors
++                gone = (row2 < 0) | ~D["present"][np.maximum(row2, 0)]
++                drop = np.flatnonzero(gone)[::-1][:len(row2) - len(row)].tolist()
++                if len(drop) < len(row2) - len(row):
++                    left = np.setdiff1d(np.arange(len(row2)), drop)
++                    drop += left[::-1][:len(row2) - len(row) - len(drop)].tolist()
++                keep = np.ones(len(row2), bool)
++                keep[drop] = False
++                D["rank"][c] = row2[keep]
++                rows[c] = dr2[keep]
++            patch.__exit__(None, None, None)
++            self._check_pairs = getattr(self, "_check_pairs", 0) + sum(len(v) for v in hits.values())
++            self._rowcache_cpu = getattr(self, "_rowcache_cpu", 0.0) + rc
++        else:
++            rc = 0.0
++        self._check_cpu = getattr(self, "_check_cpu", 0.0) + _t.process_time() - c0 - rc
++
++    def _refresh_labels(self, lab, start, stop):
++        """Backend labels of requests [start, stop): every request's answer row is its own label. The deep row (the stored list
++        a cache entry is built from) is written only for queries that are not entries: a cached center's list is what its
++        admission fetched, changed by inserts and deletes only (the tag grows or shrinks an entry from that same list, and never
++        re-admits a query that is already an entry, _ogreedy_step)."""
++        ids = lab.ids[start:stop]
++        if not len(ids):
++            return
++        lab.refresh(self.D["answer"], None, start, stop)
++        entries = self.cache.entries
++        free = np.fromiter((int(i) not in entries for i in ids), dtype=bool, count=len(ids))
++        self.cost["label_rows_protected"] = self.cost.get("label_rows_protected", 0) + int((~free).sum())
++        self.D["rank"][ids[free]] = lab.deep[start:stop][free]
++        rows = self.__dict__.setdefault("_row_sq", {})
++        for i in np.unique(ids[free]).tolist():
++            rows.pop(int(i), None)
++
++    def _take_check(self):
++        """Check CPU seconds, (insert, entry) pairs and the CPU of first computing each center's row distances (simulator bookkeeping:
++        a real cache stores the radius), since the last record, for the update-cost record."""
++        out = {"check_cpu_s": getattr(self, "_check_cpu", 0.0), "check_pairs": getattr(self, "_check_pairs", 0),
++               "rowcache_cpu_s": getattr(self, "_rowcache_cpu", 0.0)}
++        self._check_cpu, self._check_pairs, self._rowcache_cpu = 0.0, 0, 0.0
++        tm = self.__dict__.get("_update_timers")
++        if tm is not None:
++            out["parts"] = tm.take()
++        return out
++
++    def _deliver_updates(self, pos):
++        """--deliver-updates request: apply the updates scheduled up to request pos, in the middle of a batch, and record their
++        cost like the batch-start call does."""
++        import time as _t
++        u0, c0 = _t.perf_counter(), _t.process_time()
++        n = self.apply_events(pos)
++        if n:
++            rec = {"t": int(pos), "events": int(n), "s": _t.perf_counter() - u0, "cpu_s": _t.process_time() - c0}
++            rec.update(self._take_check())
++            if getattr(self.a, "update_probe", True):
++                rec.update(self._update_probe())
++            self.cost.setdefault("updates", []).append(rec)
++            self._count_waiting(self._last_ins)
++        return n
++
++    def _note_waiting(self, missed):
++        """Counter only: misses of this batch that are not entries yet."""
++        for q in np.asarray(missed).tolist():
++            if q not in self.cache.entries:
++                self._waiting.setdefault(q, [])
++
++    def _count_waiting(self, ins):
++        """Counter only, outside the update cost. Per waiting miss, keep the inserts
++        that land within the last present vector of its stored list."""
++        if not self._waiting or not len(ins):
++            return
++        D = self.D
++        X = np.ascontiguousarray(np.asarray(D["db"][ins], np.float32))
++        for c, found in self._waiting.items():
++            row = D["rank"][c]
++            row = row[row >= 0]
++            row = row[D["present"][row]]
++            if not len(row):
++                continue
++            q = np.asarray(D["q"][c], np.float32)
++            edge = ((np.asarray(D["db"][row[-1]], np.float32) - q) ** 2).sum()
++            inside = ((X - q) ** 2).sum(axis=1) <= edge
++            if inside.any():
++                found.append(np.asarray(ins)[inside])
++
++    def _close_waiting(self):
++        """Counter only, at the batch end: count the pairs of candidates that were
++        admitted as entries in this batch, and the distinct inserts among them."""
++        cost = self.cost
++        ids = [x for c, f in self._waiting.items() if c in self.cache.entries
++               for x in f]
++        if ids:
++            ids = np.concatenate(ids)
++            cost["waiting_pairs"] = cost.get("waiting_pairs", 0) + len(ids)
++            cost["waiting_inserts"] = (cost.get("waiting_inserts", 0)
++                                       + len(np.unique(ids)))
++        self._waiting = {}
+ 
+     def _ball_units(self):
+         """Pool vectors charged to the balls: cached vectors plus, under bytes accounting, every structure but the shell samples."""
+@@ -2459,6 +2669,8 @@
+         not probed. Returns wall and CPU seconds and the (insert, entry) pairs found inside an outer radius."""
+         ins = getattr(self, "_last_ins", None)
+         cache = self.cache
++        if self.D.get("labels") is not None:        # the check of _insert_into_rows is this brute force, counted in check_cpu_s
++            return {}
+         if ins is None or not len(ins) or not cache.entries or not hasattr(cache, "geo"):
+             return {}
+         if getattr(cache, "delete_rule", "oracle") != "oracle":
+@@ -2632,11 +2844,16 @@
+                 if nxt != int(self.cache.ef2):
+                     self.events.append({"t": int(s), "event": "ef2_set", "ef2": int(nxt), "previous": int(self.cache.ef2)})
+                     self.cache.ef2 = int(nxt)
++            lab = self.D.get("labels")
++            deliver = self.ev is not None and getattr(a, "deliver_updates", "batch") == "request"
++            if lab is not None and not deliver:     # backend labels of this batch's requests; outside the timed update cost
++                self._refresh_labels(lab, s, s + a.batch)
+             import time as _t
+             _u0, _uc0 = _t.perf_counter(), _t.process_time()
+             n_ev = self.apply_events(s)
+             if n_ev:            # 11-26: cost of applying database updates (presence, cache upkeep), per batch with events
+                 rec = {"t": int(t), "events": int(n_ev), "s": _t.perf_counter() - _u0, "cpu_s": _t.process_time() - _uc0}
++                rec.update(self._take_check())
+                 if getattr(a, "update_probe", True):
+                     rec.update(self._update_probe())
+                 self.cost.setdefault("updates", []).append(rec)
+@@ -2649,7 +2866,7 @@
+                 if getattr(a, "alarm_mode", "audit") == "hold":
+                     # 11-26 zero risk for a known change: serve nothing in this batch (its requests all become fresh labels of
+                     # the changed database), then calibrate on post-change labels only
+-                    self.hold_until = max(t, getattr(self, "_owed_hold", 0))      # a debt pause still owed is not cut short
++                    self.hold_until = t
+                     # 11-27: with the debt technique, a hold is a stop: the damage count restarts (between two stops <= budget)
+                     self.debt = 0.0
+             # --update-every U: LRU / ogreedy admit and evict after every U requests of the
+@@ -2672,8 +2889,22 @@
+             self._pool = {"hits": 0, "holders": 0, "cover": 0, "best_cov": 0.0, "single_ret": 0.0}
+             step = UL if (upd or timed) else len(qb)
+             Xs = None
+-            for u0 in range(0, len(qb), step):
+-                qs = qb[u0:u0 + step]
++            if deliver and (upd or timed):
++                raise SystemExit("--deliver-updates request needs the default policy step (no --update-every, untimed)")
++            if deliver:     # serve up to each update, apply it, then the rest: an update is in place before the next request
++                due = self.ev["t"][np.searchsorted(self.ev["t"], s, side="right"):np.searchsorted(self.ev["t"], s + len(qb) - 1, side="right")]
++                starts = [0] + (np.unique(due) - s).tolist()
++                chunks = list(zip(starts, starts[1:] + [len(qb)]))
++            else:
++                chunks = [(u0, u0 + step) for u0 in range(0, len(qb), step)]
++            mid_events = 0
++            self._waiting = {}
++            for u0, u1 in chunks:
++                qs = qb[u0:u1]
++                if deliver and u0:
++                    mid_events += self._deliver_updates(s + u0)
++                if deliver and lab is not None:
++                    self._refresh_labels(lab, s + u0, s + u1)
+                 if timed:
+                     q0 = int(qs[0])
+                     if self.mini is not None and q0 in self.mini and not (s < getattr(self, "hold_until", 0)):
+@@ -2735,6 +2966,8 @@
+                     cache.served_retention(qs, ns, key="truth") if self.a.label == "served"
+                     else cache.retention_exact(qs))
+                 parts.append((sc, sv, ys, ye, ns, Xs))
++                if deliver and lab is not None:
++                    self._note_waiting(qs[~sv])
+                 if getattr(a, "pool_stats", False):
+                     self._pool_acc(qs, sv, ns)
+                 if upd:
+@@ -2748,6 +2981,7 @@
+                             self.ogreedy_update(q_, s_, n_, tt)
+                         self.cal_stale = True
+                         pend = []
++            n_ev += mid_events
+             score, serve, y, y_exact = (np.concatenate([p_[i] for p_ in parts]) for i in range(4))
+             # mini-cache hits (doc 9as) do not credit the main cache's entries
+             self._tmask = (np.concatenate(self._tparts) if self.mini is not None and len(self._tparts) == len(parts)
+@@ -2801,13 +3035,7 @@
+                                 T_["lat"][jj] = T_["dt"][jj] + self._compose_ms(pos_)
+                     self.events.append({"t": int(s + stop_i), "event": "debt_stop", "debt": float(d_),
+                                         "unserved_rest": int(conv.sum())})
+-                    self.debt_stop(t, d_, s + stop_i)
+-                    if self.hold_until > t + a.batch:
+-                        self.events[-1]["pause_until"] = int(self.hold_until)
+-            if audit.any():
+-                self._misses_since_audit = int((~serve)[int(np.flatnonzero(audit)[-1]) + 1:].sum())
+-            else:
+-                self._misses_since_audit = getattr(self, "_misses_since_audit", 0) + int((~serve).sum())
++                    self.debt_stop(t)
+             hits_prev = int(serve.sum())
+             if self.mini is not None:
+                 # mini cache upkeep: audited hits got the backend's answer too (misses were admitted at lookup)
+@@ -2873,6 +3101,8 @@
+                 elif method == "ogreedy":
+                     self._bt = (np.asarray(qb), np.asarray(serve, bool), np.asarray(audit, bool), np.asarray(score))
+                     self.ogreedy_update(qb, serve, near, t)
++                    if deliver and lab is not None:
++                        self._close_waiting()
+                     self.cal_stale = True
+                     if self._ex is not None:
+                         self.log[-1].update(self._ex)
+@@ -3017,7 +3247,19 @@
+         D["backend_recall_measured"] = {
+             f"at_{k}": measured_recall(D["truth"], D["rank"], k) for k in (args.k, args.R)}
+     bfile = getattr(args, "backend_file", None)
+-    if bfile:
++    blabels = getattr(args, "backend_stream_labels", None)
++    if blabels:
++        if kind == "none":
++            raise SystemExit("--backend-stream-labels needs a changing database (--data-change)")
++        from simulations.approximate_hits.backend_states import RequestLabels
++        lab = RequestLabels(blabels)
++        lab.check_stream(streams[args.stream])
++        D["truth"] = D["rank"]          # the exact union ranking, for evaluation only
++        D["labels"] = lab
++        D["answer"], D["rank"] = lab.initial_rows(len(D["q"]))
++        D["top"] = D["rank"]
++        D["backend_recall_measured"] = dict(lab.meta.get("recall", {}), requests=int(lab.meta["n"]))
++    elif bfile:
+         # a real index (eval_real_backend.py): its deep lists and top-k
+         # answers at the tuned search effort for --backend-target
+         if kind != "none":
+@@ -3193,6 +3435,12 @@
+     ap.add_argument("--backend-seed", type=int, default=123)
+     ap.add_argument("--backend-file", type=str, default=None,
+                     help="real-index answers (results/backends/<prep>/<index>.npz)")
++    ap.add_argument("--deliver-updates", choices=["batch", "request"], default="batch",
++                    help="batch: updates reach the cache at each batch start; request: also before the first request after "
++                         "an update scheduled inside the batch (a batch is served in pieces)")
++    ap.add_argument("--backend-stream-labels", type=str, default=None,
++                    help="with --data-change: folder of per-request labels of the combined static + dynamic DiskANN backend "
++                         "(backend_states.py)")
+     ap.add_argument("--backend-target", type=str, default="0.95",
+                     help="which tuned recall target of --backend-file to use")
+     ap.add_argument("--no-maintain", action="store_true",
+@@ -3490,8 +3738,8 @@
+     res["native_bytes"] = int(D.get("native_bytes", 4))
+     if "backend_recall_measured" in D:
+         res["backend"] = dict(D["backend_recall_measured"],
+-                              target=args.backend_target if args.backend_file
+-                              else args.backend_recall, file=args.backend_file)
++                              target=args.backend_target if (args.backend_file or args.backend_stream_labels)
++                              else args.backend_recall, file=args.backend_file or args.backend_stream_labels)
+         logger.info(f"backend recall measured {D['backend_recall_measured']}")
+     key = f"phase_{args.stream}"
+     if key in streams.files or (args.stream == "shift" and "phase" in streams.files):
+--- a/simulations/approximate_hits/qv_charge.py
++++ /dev/null
+@@ -1,46 +0,0 @@
+-"""Per-setting byte charge of the QVCache prefix runs.
+-
+-With QV_CHARGE_REGIONS=1 a prefix run gets the capacity (and the charged region count) that its own configuration has on the full
+-stream: sized at its PCA dimension and at min(full-stream region count of its (dims, buckets) pair, max_regions). The counts come
+-from region_counts.json of the cell (qv_region_counts.py). Without the variable nothing changes.
+-"""
+-import json
+-import os
+-
+-import qv_bytes
+-from qv_sweep import REPO, RES
+-
+-
+-def enabled() -> bool:
+-    return bool(os.environ.get("QV_CHARGE_REGIONS"))
+-
+-
+-def cell_dim(cell: dict) -> int:
+-    return cell.get("dim") or int(__import__("numpy").load(cell["q"].replace("/ann", str(REPO)), mmap_mode="r").shape[1])
+-
+-
+-def counts_path(w, b):
+-    return RES / w / f"b{b}" / "region_counts.json"
+-
+-
+-def regions_for(w, b, dims, buckets, cap=0):
+-    """Regions a (dims, buckets) setting is charged on the full stream; None when no count was measured."""
+-    path = counts_path(w, b)
+-    counts = json.loads(path.read_text()) if path.exists() else {}
+-    n = counts.get(f"{dims}x{buckets}")
+-    if n is None:
+-        return None
+-    return min(n, cap) if cap else n
+-
+-
+-def charge_args(w, b, dims, buckets, cap=0):
+-    """--capacity and --regions-charged of one prefix job ([] when charging is off). Raises qv_bytes.InfeasibleBudget when the
+-    fixed bytes leave no room for points, and SystemExit when the region count is missing."""
+-    if not enabled():
+-        return []
+-    regions = regions_for(w, b, dims, buckets, cap)
+-    if regions is None:
+-        raise SystemExit(f"{counts_path(w, b)} has no count for {dims}x{buckets}: run qv_region_counts.py first")
+-    cell = json.loads((RES / w / f"b{b}" / "cell.json").read_text())
+-    points = qv_bytes.capacity(cell["budget_bytes"], cell_dim(cell), cell["native_coord_bytes"], dims, regions, cell=f"{w}:b{b}")
+-    return ["--capacity", str(points), "--regions-charged", str(regions)]
+--- a/simulations/approximate_hits/qv_det_final.py
++++ b/simulations/approximate_hits/qv_det_final.py
+@@ -12,21 +12,14 @@
+ import sys
+ import json
+ import argparse
+-import functools
+-import time
+-from datetime import datetime
+ from pathlib import Path
+ from concurrent.futures import ThreadPoolExecutor
+ 
+-import numpy as np
+-
+ sys.path.insert(0, str(Path(__file__).parent))
+ import qv_bytes                          # noqa: E402
+-import qv_charge                         # noqa: E402
+ from qv_sweep import REPO, RES, _run     # noqa: E402
+ 
+ TARGET = 0.9
+-CHARGE_LIMIT = None
+ 
+ 
+ def load(f):
+@@ -57,9 +50,8 @@
+ 
+ 
+ def resize_plan(w, b, args, prefix_run):
+-    """Full-stream job for one prefix candidate, sized at the full-stream region count of its (dims, buckets) pair when the cell
+-    has one (region_counts.json), else at the region count of its prefix run."""
+-    regions = qv_charge.regions_for(w, b, args["pca_dim"], args["buckets"]) or end_regions(prefix_run) or qv_bytes.QV_REGIONS_ALLOWANCE
++    """Full-stream job for one prefix candidate, sized at the region count of its prefix run."""
++    regions = end_regions(prefix_run) or qv_bytes.QV_REGIONS_ALLOWANCE
+     return sized_args(w, b, args, regions)
+ 
+ 
+@@ -68,11 +60,6 @@
+     plan, infeasible = [], []
+     for f, r in cand:
+         tag = f.stem[:len(f.stem) - len(prefix)]
+-        runs = runs_dir(w, b)
+-        if (runs / f"first_full_{tag}.json").exists() and not (runs / f"full_{tag}.json").exists():
+-            infeasible.append(dict(setting=tag, max_regions=r["args"].get("max_regions") or 0,
+-                                   reason="full-stream region count left no room for points (first_full run, no resized run)"))
+-            continue
+         try:
+             sized = resize_plan(w, b, r["args"], r)
+         except qv_bytes.InfeasibleBudget as e:
+@@ -84,12 +71,7 @@
+ 
+ 
+ def write_infeasible(w, b, infeasible):
+-    """Adds the entries to infeasible_configs.json; entries already in the file stay."""
+-    path = RES / w / f"b{b}" / "infeasible_configs.json"
+-    merged = json.loads(path.read_text()) if path.exists() else []
+-    known = {e["setting"] for e in merged}
+-    merged += [e for e in infeasible if e["setting"] not in known]
+-    path.write_text(json.dumps(merged, indent=1))
++    (RES / w / f"b{b}" / "infeasible_configs.json").write_text(json.dumps(infeasible, indent=1))
+ 
+ 
+ def runs_dir(w, b):
+@@ -128,93 +110,6 @@
+         list(ex.map(lambda j: _run(*j), redo))
+ 
+ 
+-def finished(f):
+-    """A full-stream file with a result (a copy may hold a file that only has its args)."""
+-    return f.exists() and "retention" in load(f)
+-
+-
+-@functools.lru_cache(maxsize=None)
+-def cell_geometry(w, b):
+-    """(cell.json, query dimension) of a cell."""
+-    cell = load(RES / w / f"b{b}" / "cell.json")
+-    d = cell.get("dim") or int(np.load(cell["q"].replace("/ann", str(REPO)), mmap_mode="r").shape[1])
+-    return cell, d
+-
+-
+-def charge_share(w, b, run):
+-    """Logical bytes of the run's cache (points at its capacity, PCA state, measured region records) over the budget."""
+-    cell, d = cell_geometry(w, b)
+-    args = run["args"]
+-    regions = end_regions(run) or args.get("regions_charged", 0)
+-    used = (args["capacity"] * qv_bytes.point_bytes(d, cell["native_coord_bytes"])
+-            + qv_bytes.fixed_bytes(d, args["pca_dim"], regions))
+-    return used / cell["budget_bytes"]
+-
+-
+-def meets_floor(w, b, tag):
+-    f = runs_dir(w, b) / f"full_{tag}.json"
+-    if not finished(f):
+-        return False
+-    run = load(f)
+-    return run["retention"] >= TARGET and (CHARGE_LIMIT is None or charge_share(w, b, run) <= CHARGE_LIMIT)
+-
+-
+-def confirm_until_floor(plan, batch, workers, stop_at=None, batch_minutes=0.0, new_only=False, max_batches=None,
+-                        skip_batches=0, first_setting=None):
+-    """Full-stream runs of each cell's ordered candidates, `batch` at a time, until a batch holds a setting that meets the floor
+-    (or the candidates run out). A cell that already has a passing full run among its candidates is not run again. With stop_at
+-    (epoch seconds) no batch starts that would not end by then (batch_minutes). plan is cut to the candidates that were run
+-    or already had a run; returns whether the deadline stopped it.
+-    new_only: candidates that already have a full run count as tried and are skipped, and a stored passing run does not end the
+-    cell: the next batches of untried candidates run until one batch holds a pass (the selection then pools every full run).
+-    max_batches caps the batches started in this call. skip_batches drops the first skip_batches * batch of the untried candidates
+-    (with new_only), so another run can take them. first_setting drops the candidates before that setting in the candidate
+-    order, whatever has run."""
+-    rest = {k: list(cs) for k, cs in plan.items()}
+-    plan.clear()
+-    if first_setting is not None:
+-        rest = {k: cs[[tag for tag, _ in cs].index(first_setting):] for k, cs in rest.items()}
+-    if new_only:
+-        rest = {k: [c for c in cs if not finished(runs_dir(*k) / f"full_{c[0]}.json")] for k, cs in rest.items()}
+-        rest = {k: cs[skip_batches * batch:] for k, cs in rest.items()}
+-        done = {k for k, cs in rest.items() if not cs}
+-    else:
+-        done = {k for k, cs in rest.items() if any(meets_floor(*k, tag) for tag, _ in cs)}
+-    for k in done:
+-        plan[k] = [c for c in rest[k] if finished(runs_dir(*k) / f"full_{c[0]}.json")]
+-    if new_only:
+-        plan.update({k: [] for k in done})
+-    active = set(rest) - done
+-    stopped = False
+-    started = 0
+-    while active:
+-        if stop_at is not None and time.time() + batch_minutes * 60 > stop_at:
+-            stopped = True
+-            break
+-        if max_batches is not None and started >= max_batches:
+-            stopped = True
+-            break
+-        started += 1
+-        step = {k: rest[k][:batch] for k in active}
+-        for k in active:
+-            rest[k] = rest[k][batch:]
+-        confirm(step, workers)
+-        for k in list(active):
+-            plan.setdefault(k, []).extend(step[k])
+-            if any(meets_floor(*k, tag) for tag, _ in step[k]) or not rest[k]:
+-                active.discard(k)
+-    return stopped
+-
+-
+-def write_tried(plan, out_suffix, stopped):
+-    """Per cell: candidates that have a full-stream run, and whether any meets the floor."""
+-    for (w, b), cs in plan.items():
+-        tried = [tag for tag, _ in cs if finished(runs_dir(w, b) / f"full_{tag}.json")]
+-        (RES / w / f"b{b}" / f"ext_tried{out_suffix}.json").write_text(json.dumps(
+-            dict(settings_tried=len(tried), passed=any(meets_floor(w, b, t) for t in tried), stopped_at_deadline=stopped,
+-                 settings=tried), indent=1))
+-
+-
+ def select(plan, out_name):
+     """Write the final file of each planned cell from its full-stream runs; the cells with no finished run."""
+     missing = []
+@@ -222,17 +117,17 @@
+         best = None
+         for tag, args in cs:
+             f = runs_dir(w, b) / f"full_{tag}.json"
+-            if not finished(f):
++            if not f.exists():
+                 continue
+             r = load(f)
+-            meets = meets_floor(w, b, tag)
++            meets = r["retention"] >= TARGET
+             key = (meets, r["hit_rate"] if meets else r["retention"])
+             if best is None or key > best[0]:
+                 best = (key, tag, args, r)
+         if best:
+             key, tag, args, r = best
+             res = dict(workload=w, budget=b, setting=tag, hit_rate=[r["hit_rate"]], retention=[r["retention"]], hit_mean=r["hit_rate"],
+-                       retention_mean=r["retention"], meets_target_fresh=bool(key[0]), meets_target_in_selection=bool(key[0]),
++                       retention_mean=r["retention"], meets_target_fresh=bool(r["retention"] >= TARGET), meets_target_in_selection=bool(key[0]),
+                        deterministic=True, capacity=r["args"].get("capacity"), max_regions=r["args"].get("max_regions") or 0,
+                        regions_charged=r["args"].get("regions_charged"), regions_measured=end_regions(r),
+                        regions_within_charge=end_regions(r) is not None
+@@ -249,7 +144,7 @@
+     """settings plus every other full-stream run of the cell (they are shared across targets), for the selection only."""
+     known = {tag for tag, _ in settings}
+     extra = [(f.stem[len("full_"):], None) for f in sorted(runs_dir(w, b).glob("full_*.json"))
+-             if f.stem[len("full_"):] not in known and finished(f)]
++             if f.stem[len("full_"):] not in known]
+     return settings + extra
+ 
+ 
+@@ -264,23 +159,6 @@
+     if infeasible:
+         write_infeasible(w, b, json.loads((RES / w / f"b{b}" / "infeasible_configs.json").read_text()) + infeasible)
+     return plan or None
+-
+-
+-def write_candidate_list(cells, prefix, out):
+-    """Read-only: the confirm order of --until-floor for each cell. Never starts a run."""
+-    listing = {}
+-    for c in cells:
+-        w, b = c.split(":")
+-        runs = [(f, load(f)) for f in sorted(runs_dir(w, b).glob(f"*{prefix}.json")) if not f.name.startswith(("full_", "first_full_", "timed_"))]
+-        if not runs:
+-            sys.exit(f"{c}: no prefix runs ({prefix}) in {runs_dir(w, b)}; nothing is regenerated")
+-        ok = sorted([r for r in runs if r[1]["retention"] >= TARGET], key=lambda r: -r[1]["hit_rate"])
+-        rest = sorted([r for r in runs if r[1]["retention"] < TARGET], key=lambda r: -r[1]["retention"])
+-        listing[c] = [dict(setting=f.stem[:len(f.stem) - len(prefix)], prefix_hit=r["hit_rate"], prefix_retention=r["retention"],
+-                           meets_prefix_floor=r["retention"] >= TARGET,
+-                           full_run=(runs_dir(w, b) / f"full_{f.stem[:len(f.stem) - len(prefix)]}.json").exists()) for f, r in ok + rest]
+-    Path(out).write_text(json.dumps(dict(floor=TARGET, cells=listing), indent=1))
+-    print({c: len(v) for c, v in listing.items()}, "candidates;", out)
+ 
+ 
+ def main():
+@@ -296,30 +174,9 @@
+                     "confirmed for this target (a setting chosen for another target may meet this one)")
+     ap.add_argument("--out-suffix", default="", help="appended to the final file name (before .json), so an earlier file is kept")
+     ap.add_argument("--top", type=int, default=3, help="prefix settings confirmed on the full stream per cell")
+-    ap.add_argument("--until-floor", action="store_true", help="confirm candidates in batches of --top, in order of prefix hit rate "
+-                    "(prefix retention at the floor first, then the rest by prefix retention), until one meets the floor on the "
+-                    "full stream; at most --max-confirm candidates")
+-    ap.add_argument("--new-runs-only", action="store_true", help="with --until-floor: skip candidates that already have a full run "
+-                    "and ignore stored passing runs; stop at the first batch of new runs that holds a pass")
+-    ap.add_argument("--ranked-only", action="store_true", help="with --until-floor: only the candidates whose prefix retention "
+-                    "meets the floor (the cell's ranked list)")
+-    ap.add_argument("--skip-batches", type=int, default=0, help="with --new-runs-only: leave out the first N batches of untried candidates")
+-    ap.add_argument("--first-setting", help="with --until-floor: leave out the candidates before this setting in the candidate order")
+-    ap.add_argument("--max-batches", type=int, help="with --until-floor: start at most this many batches")
+-    ap.add_argument("--charge-limit", type=float, help="with --until-floor: a pass also needs a charge share of the budget at "
+-                    "most this (see charge_share)")
+-    ap.add_argument("--max-confirm", type=int, default=12)
+-    ap.add_argument("--stop-at", help="UTC time (ISO, e.g. 2026-12-27T13:00:00Z) after which --until-floor starts no new batch")
+-    ap.add_argument("--batch-minutes", type=float, default=0.0, help="with --stop-at: a batch starts only if it can end by then")
+-    ap.add_argument("--list-out", help="write the cell's candidates in confirm order (prefix hit rate, retention, whether a "
+-                    "full-stream run exists) to this file and exit; runs nothing; exits with an error when no prefix run exists")
+     a = ap.parse_args()
+-    global TARGET, CHARGE_LIMIT
++    global TARGET
+     TARGET = a.target - a.tol
+-    CHARGE_LIMIT = a.charge_limit
+-    if a.list_out:
+-        write_candidate_list(a.cells, a.prefix, a.list_out)
+-        return
+     out_name = "final.json" if abs(a.target - 0.9) < 1e-9 else f"final_T{a.target:g}.json"
+     out_name = out_name[:-len(".json")] + a.out_suffix + ".json"
+     if not a.timed:
+@@ -328,22 +185,12 @@
+             w, b = c.split(":")
+             runs = [(f, load(f)) for f in sorted(runs_dir(w, b).glob(f"*{a.prefix}.json")) if not f.name.startswith(("full_", "timed_"))]
+             ok = sorted([r for r in runs if r[1]["retention"] >= TARGET], key=lambda r: -r[1]["hit_rate"])
+-            if a.until_floor:
+-                rest = sorted([r for r in runs if r[1]["retention"] < TARGET], key=lambda r: -r[1]["retention"])
+-                plan[(w, b)], infeasible = feasible_candidates(w, b, ok if a.ranked_only else ok + rest, a.prefix, a.max_confirm)
+-            else:
+-                cand = ok if ok else sorted(runs, key=lambda r: -r[1]["retention"])
+-                plan[(w, b)], infeasible = feasible_candidates(w, b, cand, a.prefix, a.top if ok else 2)
++            cand = ok if ok else sorted(runs, key=lambda r: -r[1]["retention"])
++            plan[(w, b)], infeasible = feasible_candidates(w, b, cand, a.prefix, a.top if ok else 2)
+             write_infeasible(w, b, infeasible)
+             if not plan[(w, b)]:
+                 sys.exit(f"{c}: every candidate setting is infeasible at this budget")
+-        if a.until_floor:
+-            stop_at = datetime.fromisoformat(a.stop_at.replace("Z", "+00:00")).timestamp() if a.stop_at else None
+-            stopped = confirm_until_floor(plan, a.top, a.workers, stop_at, a.batch_minutes, a.new_runs_only, a.max_batches,
+-                                          a.skip_batches, a.first_setting)
+-            write_tried(plan, a.out_suffix, stopped)
+-        else:
+-            confirm(plan, a.workers)
++        confirm(plan, a.workers)
+         pool = {k: with_all_full_runs(*k, cs) for k, cs in plan.items()} if a.pool_full else plan
+         missing = select(pool, out_name)
+         # every uncapped candidate outgrew the budget on the full stream: confirm the region-capped candidates
+--- a/simulations/approximate_hits/qv_det_refine.py
++++ b/simulations/approximate_hits/qv_det_refine.py
+@@ -16,8 +16,6 @@
+ from concurrent.futures import ThreadPoolExecutor
+ 
+ sys.path.insert(0, str(Path(__file__).parent))
+-import qv_bytes                                                    # noqa: E402
+-import qv_charge                                                   # noqa: E402
+ import qv_sweep                                                    # noqa: E402
+ from qv_sweep import RES, _run, tag                                # noqa: E402
+ 
+@@ -36,15 +34,10 @@
+ 
+ 
+ def job(w, b, D, m, p, dims, bk, L=128, strat="SEQUENTIAL_LRU_ADAPTIVE", cap=0):
+-    """The job tuple, or None when the setting's charge leaves no room for points (QV_CHARGE_REGIONS)."""
+-    try:
+-        charge = qv_charge.charge_args(w, b, dims, bk, cap)
+-    except qv_bytes.InfeasibleBudget:
+-        return None
+     name = tag(D, m, p, dims, bk, cap) + (f"_L{L}" if L != 128 else "") + ("_" + strat if strat != "SEQUENTIAL_LRU_ADAPTIVE" else "") + f"_q{Q}"
+     return (w, b, name, ["--D", str(D), "--mini", str(m), "--p", str(p), "--pca-dim", str(dims), "--buckets", str(bk),
+                          "--memory-L", str(L), "--strategy", strat, "--max-queries", str(Q), "--det"]
+-            + charge + (["--max-regions", str(cap)] if cap else []))
++            + (["--max-regions", str(cap)] if cap else []))
+ 
+ 
+ def cap_of(args):
+@@ -118,7 +111,7 @@
+     a = ap.parse_args()
+     TARGET = a.target
+     for rnd in [round_a] * a.passes + [round_l]:
+-        jobs = [j for c in a.cells for j in rnd(*c.split(":")) if j is not None]
++        jobs = [j for c in a.cells for j in rnd(*c.split(":"))]
+         print(rnd.__name__, len(jobs), "jobs", flush=True)
+         with ThreadPoolExecutor(a.workers) as ex:
+             list(ex.map(lambda j: _run(*j), jobs))
+--- a/simulations/approximate_hits/qv_det_tune.py
++++ b/simulations/approximate_hits/qv_det_tune.py
+@@ -15,7 +15,6 @@
+ 
+ sys.path.insert(0, str(Path(__file__).parent))
+ import qv_bytes                                                    # noqa: E402
+-import qv_charge                                                   # noqa: E402
+ import qv_sweep                                                    # noqa: E402
+ from qv_sweep import RES, REPO, _run, tag                          # noqa: E402
+ 
+@@ -89,15 +88,10 @@
+             if not cap_feasible(w, b, dims, cap):
+                 skipped.append(dict(D=D, mini=m, p=p, pca_dim=dims, buckets=bk, max_regions=cap))
+                 continue
+-            try:
+-                charge = qv_charge.charge_args(w, b, dims, bk, cap)
+-            except qv_bytes.InfeasibleBudget:
+-                skipped.append(dict(D=D, mini=m, p=p, pca_dim=dims, buckets=bk, max_regions=cap))
+-                continue
+             name = tag(D, m, p, dims, bk, cap) + f"_q{a.max_queries}"
+             extra = ["--D", str(D), "--mini", str(m), "--p", str(p), "--pca-dim", str(dims), "--buckets", str(bk),
+                      "--max-queries", str(a.max_queries), "--det"]
+-            jobs.append((w, b, name, extra + charge + (["--max-regions", str(cap)] if cap else [])))
++            jobs.append((w, b, name, extra + (["--max-regions", str(cap)] if cap else [])))
+         (RES / w / f"b{b}" / "infeasible_caps.json").write_text(json.dumps(skipped, indent=1))
+         if not any(j[0] == w and j[1] == b for j in jobs):
+             sys.exit(f"{c}: every setting is infeasible at this budget")
+--- a/simulations/approximate_hits/qv_region_counts.py
++++ /dev/null
+@@ -1,59 +0,0 @@
+-#!/usr/bin/env python3
+-"""Full-stream PCA region count of every (dims, buckets) pair the QVCache tuning uses, per cell (region_counts.json).
+-
+-One run per pair on the whole stream (D 0, 2 mini-indexes, p 0.5: the setting that inserts the most). The count depends on the
+-stream and the pair, not on the cache size. qv_charge.py reads the file to charge each prefix run like its full-stream run.
+-
+-  QV_DIR=... QV_RES=qvcache_det QV_PCA_SAMPLE_RATE=10 python3 simulations/approximate_hits/qv_region_counts.py CELL ... [--workers 8]
+-"""
+-import sys
+-import json
+-import argparse
+-from pathlib import Path
+-from concurrent.futures import ThreadPoolExecutor
+-
+-sys.path.insert(0, str(Path(__file__).parent))
+-from qv_sweep import RES, _run            # noqa: E402
+-
+-PAIRS = [(16, 8), (32, 16), (64, 8), (16, 32), (16, 64), (24, 12), (32, 8), (64, 32)]
+-
+-
+-def run_name(dims, buckets):
+-    return f"regcount_r{dims}x{buckets}"
+-
+-
+-def job(w, b, dims, buckets):
+-    return (w, b, run_name(dims, buckets), ["--D", "0", "--mini", "2", "--p", "0.5", "--pca-dim", str(dims),
+-                                            "--buckets", str(buckets), "--det"])
+-
+-
+-def collect(w, b, pairs=PAIRS):
+-    counts = {}
+-    for dims, buckets in pairs:
+-        f = RES / w / f"b{b}" / "runs" / f"{run_name(dims, buckets)}.json"
+-        if f.exists():
+-            end = (json.loads(f.read_text()).get("pca_regions") or {}).get("end")
+-            if end is not None:
+-                counts[f"{dims}x{buckets}"] = int(end)
+-    return counts
+-
+-
+-def main():
+-    ap = argparse.ArgumentParser()
+-    ap.add_argument("cells", nargs="+")
+-    ap.add_argument("--workers", type=int, default=8)
+-    a = ap.parse_args()
+-    cells = [c.split(":") for c in a.cells]
+-    jobs = [job(w, b, dims, bk) for w, b in cells for dims, bk in PAIRS]
+-    with ThreadPoolExecutor(a.workers) as ex:
+-        list(ex.map(lambda j: _run(*j), jobs))
+-    for w, b in cells:
+-        counts = collect(w, b)
+-        if len(counts) != len(PAIRS):
+-            sys.exit(f"{w}:{b}: region counts missing for {sorted(set(f'{d}x{k}' for d, k in PAIRS) - set(counts))}")
+-        (RES / w / f"b{b}" / "region_counts.json").write_text(json.dumps(counts, indent=1))
+-        print(w, b, counts, flush=True)
+-
+-
+-if __name__ == "__main__":
+-    main()
+--- /dev/null
++++ b/simulations/approximate_hits/recall_recheck.py
+@@ -0,0 +1,74 @@
++#!/usr/bin/env python3
++"""Read-only recall check of stored backend labels (fresh_backend.py labels output).
++
++Recomputes recall@10 of the stored combined answer of every request against the exact top-10 of the database at that
++request (events up to the request applied, as label_stream does with --sim-batch 1), from the union ranking in the prep.
++Prints the mean over the stream, the mean and minimum per block, and the single-request points of the A6 series.
++
++  PYTHONPATH=. .venv-ann/bin/python simulations/approximate_hits/recall_recheck.py --prep <prep> --labels <dir> \
++      --schedule burst --out <dir>
++"""
++import argparse
++import json
++from pathlib import Path
++
++import numpy as np
++
++from simulations.approximate_hits.fresh_backend import Events, exact_top, recall_at
++
++
++def recheck(stream, rank, events, answer, k=10, block=5000, every=5000):
++    present = events.initial.copy()
++    rec = np.empty(len(stream))
++    for i in range(len(stream)):
++        ids, ins = events.upto(i)
++        if len(ids):
++            present[ids[ins]] = True
++            present[ids[~ins]] = False
++        truth = exact_top(rank[stream[i:i + 1]], present, k)
++        rec[i] = recall_at(truth, answer[i:i + 1], k)
++    blocks = [{"start": s, "mean": float(rec[s:s + block].mean()), "min": float(rec[s:s + block].min())}
++              for s in range(0, len(rec), block)]
++    return {"n": len(rec), "mean": float(rec.mean()),
++            "points": {int(p): float(rec[p]) for p in range(0, len(rec), every)}, "blocks": blocks}
++
++
++def load_rank(prep, kind="shell"):
++    topU = np.load(Path(prep) / "topU1000.npy")
++    extra = np.load(Path(prep) / f"rank_extra_{kind}.npz")
++    width = extra["rows"].shape[1] if len(extra["flagged"]) else topU.shape[1]
++    rank = np.full((len(topU), width), -1, dtype=np.int32)
++    rank[:, :topU.shape[1]] = topU
++    if len(extra["flagged"]):
++        rank[extra["flagged"]] = extra["rows"]
++    return rank
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--prep", required=True)
++    ap.add_argument("--labels", required=True)
++    ap.add_argument("--schedule", choices=["burst", "gradual"], required=True)
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--block", type=int, default=5000)
++    ap.add_argument("--floor", type=float, default=0.93, help="exit 3 if a block mean is below this")
++    a = ap.parse_args()
++    from simulations.approximate_hits.backend_states import RequestLabels
++    lab = RequestLabels(a.labels)
++    res = recheck(np.asarray(lab.ids, dtype=np.int64), load_rank(a.prep), Events(a.prep, "shell", a.schedule),
++                  np.asarray(lab.answer), block=a.block, every=a.block)
++    out = Path(a.out)
++    out.mkdir(parents=True, exist_ok=True)
++    (out / f"recheck_{a.schedule}.json").write_text(json.dumps(res, indent=1))
++    print(f"{a.schedule}: {res['n']} requests, mean recall@10 {res['mean']:.4f}")
++    for b in res["blocks"]:
++        print(f"  block {b['start']:>6}: mean {b['mean']:.4f} min {b['min']:.2f}")
++    print("single-request points:", {k: round(v, 2) for k, v in res["points"].items()})
++    low = [b["start"] for b in res["blocks"] if b["mean"] < a.floor]
++    if low:
++        print(f"STOP: block means below {a.floor} at {low}")
++        raise SystemExit(3)
++
++
++if __name__ == "__main__":
++    main()
+--- a/simulations/approximate_hits/scale_backend.py
++++ b/simulations/approximate_hits/scale_backend.py
+@@ -26,6 +26,7 @@
+ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+ logger = logging.getLogger(__name__)
+ RES = Path("simulations/approximate_hits/results")
++HEADLINE_GRID = [64, 80, 96, 100, 128, 160, 200, 256, 320, 400, 512]
+ GRID = [10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 160, 200, 256, 320, 400, 512, 640, 800, 1000]
+ BIG = Path("datasets/aker/spacev1b/spacev-100m-f32.npy")
+ 
+@@ -49,11 +50,13 @@
+ 
+ def main():
+     ap = argparse.ArgumentParser()
+-    ap.add_argument("phase", choices=["build", "answers", "latency"])
++    ap.add_argument("phase", choices=["build", "answers", "retune", "latency"])
+     ap.add_argument("--n", type=int, required=True)
+     ap.add_argument("--index-dir", required=True)
+     ap.add_argument("--threads", type=int, default=32)
++    ap.add_argument("--build-gb", type=int, default=90, help="build memory limit of the disk index (GB)")
+     ap.add_argument("--beam", type=int, default=32)
++    ap.add_argument("--grid", type=int, nargs="+", default=None, help="retune: search lists to try, ascending")
+     ap.add_argument("--target", type=float, default=0.95)
+     ap.add_argument("--nodes", type=int, default=None, help="base node cache for the latency (default: SPACEV's, node_cache.json)")
+     a = ap.parse_args()
+@@ -67,7 +70,7 @@
+         db = base(a.n)
+         t0 = time.time()
+         diskannpy.build_disk_index(data=db, distance_metric="l2", index_directory=str(d), complexity=100, graph_degree=64,
+-                                   search_memory_maximum=32 * a.n / 1e9, build_memory_maximum=128, num_threads=a.threads,
++                                   search_memory_maximum=32 * a.n / 1e9, build_memory_maximum=a.build_gb, num_threads=a.threads,
+                                    pq_disk_bytes=0, index_prefix="ann")
+         (out / "diskann_build.json").write_text(json.dumps({"n_db": a.n, "build_s": time.time() - t0, "built_in": str(d),
+                                                             "R": 64, "L": 100, "pq_gb": 32 * a.n / 1e9}, indent=1))
+@@ -75,6 +78,11 @@
+         return
+     from simulations.approximate_hits.diskann_aio import open_disk_index
+     nc = int(json.loads((RES / "backends" / "spacev-aker-0.6" / "node_cache.json").read_text())["chosen"]["nodes"])
++    if a.phase == "retune":
++        ix = open_disk_index(max_wait=3600, index_directory=a.index_dir, num_threads=a.threads, num_nodes_to_cache=0, index_prefix="ann")
++        for p in preps:
++            retune(a, p, ix)
++        return
+     if a.phase == "answers":
+         ix = open_disk_index(max_wait=3600, index_directory=a.index_dir, num_threads=a.threads, num_nodes_to_cache=0, index_prefix="ann")
+         for p in preps:                   # each Zipf stream has its own query pool (q.npy), as at 10M (backends/spacev-aker-<z>)
+@@ -102,6 +110,67 @@
+         res["latency"] = {"node_cache": int(nodes), "L": L, **summary(lat), "n": int(len(lat))}
+         (bo / "diskann.json").write_text(json.dumps(res, indent=1))
+         logger.info(f"{p.name}: {summary(lat)}")
++
++
++def request_sample(p):
++    """(warm-up, 5,000 requests drawn with repeats from the stream after it, seed 3): workload_recall.py's sample."""
++    stream = np.asarray(np.load(p / "streams.npz")["trace"], dtype=np.int64)
++    warm = min(20000, len(stream) // 5)
++    return warm, np.random.default_rng(3).choice(stream[warm:], 5000, replace=True)
++
++
++def retune(a, p, ix):
++    """Search list by the headline rule (select_backend.py, workload_recall.py): the smallest list of HEADLINE_GRID (the
++    headline's 100.. plus the scaling grid's 64, 80, 96)
++    whose recall@10 on 5,000 requests drawn from the stream after the warm-up (with repeats, seed 3) reaches the
++    target. Answers are searched again at that list; the deep lists (complexity 500 at any list <= 500) are kept.
++    The previous diskann.json/.npz are kept as diskann_pool_tuned.*"""
++    out = RES / "backends" / p.name
++    old_npz = out / "diskann.npz"
++    if (out / "diskann_pool_tuned.json").exists():
++        logger.info(f"{out}: already retuned")
++        return
++    q = np.load(p / "q.npy")
++    xs = q.astype(np.int8)
++    truth = np.load(p / "top500.npy", mmap_mode="r")
++    warm, req = request_sample(p)
++
++    def search(idx, k, L):
++        ids, _ = ix.batch_search(np.ascontiguousarray(xs[idx]), k_neighbors=k, complexity=max(L, k), beam_width=a.beam,
++                                 num_threads=a.threads)
++        return ids.astype(np.int64)
++
++    curve, L = {}, None
++    grid = sorted(getattr(a, "grid", None) or HEADLINE_GRID)
++    for L_ in grid:
++        r = recall(np.asarray(truth[req, :10]), search(req, 10, L_), 10)
++        curve[L_] = r
++        logger.info(f"{p.name} L {L_}: recall@10 on requests {r:.4f}")
++        if r >= a.target:
++            L = L_
++            break
++    if L is None:
++        raise SystemExit("target not reached")
++    old = json.loads((out / "diskann.json").read_text())
++    deep = np.load(old_npz)["deep_0.95"]
++    if len(deep) != len(q):
++        raise SystemExit(f"{old_npz}: deep lists do not cover the query pool")
++    allq = np.arange(len(q))
++    t0 = time.time()
++    ans = np.concatenate([search(allq[c:c + 8192], 20, L) for c in range(0, len(q), 8192)])
++    old_stats = old["targets"]["0.95"]
++    stats = {"effort": L, "beam": a.beam, "recall_answer_at_k": recall(np.asarray(truth[:, :10]), ans, 10),
++             "recall_deep_at_k": old_stats["recall_deep_at_k"], "recall_deep_at_R": old_stats["recall_deep_at_R"],
++             "answer_s": time.time() - t0}
++    logger.info(f"{p.name} retuned: {stats}")
++    (out / "diskann.json").rename(out / "diskann_pool_tuned.json")
++    old_npz.rename(out / "diskann_pool_tuned.npz")
++    np.savez(out / "diskann.npz", **{"answer_0.95": ans.astype(np.int32), "deep_0.95": deep.astype(np.int32)})
++    res = dict(old, curve={str(k): v for k, v in curve.items()}, targets={"0.95": stats},
++               tuning={"rule": "headline", "sample": "5000 requests after warm-up, seed 3, with repeats",
++                       "warmup": warm, "grid": grid, "previous_list": old_stats["effort"]})
++    (out / "diskann.json").write_text(json.dumps(res, indent=1))
++    logger.info(f"wrote {out}/diskann.npz, .json")
+ 
+ 
+ def answers(a, p, ix, nc):
+--- a/simulations/approximate_hits/throughput_replay.py
++++ b/simulations/approximate_hits/throughput_replay.py
+@@ -110,53 +110,6 @@
+     return f if f.exists() else Path("datasets/esci/data_vectors/esci_queries.npy")
+ 
+ 
+-def proc_state(pid):
+-    out = {}
+-    for name in ("status", "wchan", "io"):
+-        try:
+-            text = Path(f"/proc/{pid}/{name}").read_text()
+-        except OSError:
+-            continue
+-        out[name] = [ln for ln in text.splitlines() if name != "status" or ln.startswith(("State", "VmRSS"))] \
+-            if name != "wchan" else text
+-    return out
+-
+-
+-def aio_usage():
+-    try:
+-        return Path("/proc/sys/fs/aio-nr").read_text().strip(), Path("/proc/sys/fs/aio-max-nr").read_text().strip()
+-    except OSError:
+-        return None
+-
+-
+-def start_beat(what, every=30):
+-    """Logs a progress line while a start-up step runs, until the returned event is set."""
+-    import threading
+-    stop = threading.Event()
+-
+-    def beat():
+-        t0 = time.time()
+-        while not stop.wait(every):
+-            logger.info(f"{what}: {time.time() - t0:.0f} s, aio {aio_usage()}, {proc_state(os.getpid())}")
+-
+-    threading.Thread(target=beat, daemon=True).start()
+-    return stop
+-
+-
+-def wait_ready(done, procs, timeout):
+-    """One ready message per backend process, each within timeout s (the index opens are serialized: a node cache that is
+-    not prepared makes every open read the disk for minutes). On a timeout the state of every process is logged before exiting."""
+-    import queue
+-    for n in range(len(procs)):
+-        try:
+-            done.get(timeout=timeout)
+-        except queue.Empty:
+-            logger.error(f"{n} of {len(procs)} backend processes ready, none new in {timeout:.0f} s, aio {aio_usage()}")
+-            for p_ in procs:
+-                logger.error(f"pid {p_.pid} alive {p_.is_alive()} {proc_state(p_.pid)}")
+-            raise SystemExit("backend processes did not start in time")
+-
+-
+ def worker(info, qfile, jobs, done, dtype):
+     if info.get("backend") == "pgvector":
+         return pg_worker(info, qfile, jobs, done)
+@@ -166,12 +119,9 @@
+         return lance_worker(info, qfile, jobs, done)
+     from simulations.approximate_hits.diskann_aio import open_disk_index
+     q = np.load(qfile, mmap_mode="r")
+-    stop_beat = start_beat(f"worker {os.getpid()} opening the index")
+     ix = open_disk_index(max_wait=3600, index_directory=info["index_dir"], num_threads=2,
+                          num_nodes_to_cache=info.get("nodes", 0), cache_mechanism=1 if info.get("nodes", 0) else 0,
+                          index_prefix="ann")
+-    stop_beat.set()
+-    logger.info(f"worker {os.getpid()} ready")
+     done.put(("ready", 0, 0.0))
+     reader = None
+     while True:
+@@ -610,7 +560,8 @@
+                  for _ in range(a.backend_procs)]
+         for p in procs:
+             p.start()
+-        wait_ready(done, procs, float(os.environ.get("RECAL_STARTUP_TIMEOUT", 3600)))
++        for _ in procs:
++            done.get(timeout=3600)
+         creq, cprocs = None, []
+         if a.cache_workers > 0:
+             creq = ctx.Queue()
+--- a/simulations/approximate_hits/workloads.py
++++ b/simulations/approximate_hits/workloads.py
+@@ -109,6 +109,10 @@
+     for _N in (1000000, 3000000, 30000000, 100000000):
+         _nm = f"spacev-aker-{_z}-n{_N}"
+         WORKLOADS[_nm] = Workload(_nm, f"SPACEV, Zipf {_z}, {_N / 1e6:g}M vectors", _nm, budgets=(0.01, 0.1), group="scale")
++    # the 10M point under the scaling protocol (scale-cache rounds); its own group keeps the latency job lists unchanged
++    _nm = f"spacev-aker-{_z}-n10000000"
++    WORKLOADS[_nm] = Workload(_nm, f"SPACEV, Zipf {_z}, 10M vectors (scaling protocol)", _nm, budgets=(0.01, 0.1),
++                              group="scale-cache")
+ 
+ 
+ def get(name):

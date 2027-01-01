@@ -1,0 +1,17 @@
+requests
+pandas
+numpy
+matplotlib
+scikit-learn
+tqdm
+seaborn
+umap-learn
+# Added from main (scipy is imported by simulations/approximate_hits/online_sim.py)
+scipy
+pytest
+lightgbm
+
+# Q1: see requirements-q1.txt, requirements-encode.txt
+pandas
+torch
+sentence-transformers

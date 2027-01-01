@@ -1,0 +1,615 @@
+--- a/simulations/approximate_hits/accounting.py
++++ b/simulations/approximate_hits/accounting.py
+@@ -15,8 +15,8 @@
+   repeat_hash   the exact-repeat hash table, 16 bytes per entry (when the fast path is on)
+   model         the model: mean, scale and coefficient per feature, and the intercept, float32
+ 
+-The simulator's own bookkeeping that a real cache would also keep outside the budget (candidate deep lists, scoring set,
+-calibration labels, credits) is logged per batch in bytes (aux_bytes) and not charged.
++The simulator's own bookkeeping that a real cache would also keep outside the budget (candidate deep-list ids, scoring set,
++calibration labels, credits; no candidate vectors) is logged per batch in bytes (aux_bytes) and not charged.
+ 
+ Units: the controllers count in "pool vectors" (dim x pool bytes). memory() returns charged bytes / that unit, so every
+ comparison with M (also in pool vectors) is unchanged.
+--- a/simulations/approximate_hits/online_sim.py
++++ b/simulations/approximate_hits/online_sim.py
+@@ -728,7 +728,7 @@
+         self.audits = [r for r in self.audits if r[0] > ws]
+         self.n_checks = 0
+         if getattr(a, "alarm_mode", "audit") == "hold":
+-            self.hold_until = max(t + a.batch, getattr(self, "_owed_hold", 0))      # a debt pause still owed is not cut short
++            self.hold_until = t + a.batch
+         else:
+             self.defer_cal_until = t + a.batch
+         if getattr(a, "og_every", 0) and self.ref:
+@@ -751,37 +751,16 @@
+         hi = getattr(self.a, "debt_max_aim", 0.99)
+         return self.T + (hi - self.T) * min(getattr(self, "debt", 0.0) / B, 1.0)
+ 
+-    def debt_pause_end(self, t, debt, stop_pos):
+-        """First stream position that may serve again after a debt stop at stop_pos, in the batch that ends at t: today's end (the
+-        rest of that batch and one more batch) or, if later, the end of the pause that covers debt / (1 - T) queries. Every query of
+-        the pause goes to the backend and its recall is 1, 1 - T above the target. A pause that ends inside a batch is rounded up to
+-        the end of that batch."""
+-        end = t + self.a.batch
+-        if stop_pos is None or self.T >= 1.0:
+-            return end
+-        need = int(np.ceil(round(debt / (1.0 - self.T), 9)))
+-        if stop_pos + 1 + need > end:
+-            end = t + self.a.batch * -(-(stop_pos + 1 + need - t) // self.a.batch)
+-        return end
+-
+-    def debt_pause_rest(self, debt, done):
+-        """Queries still to pause for after a reset with this debt, when `done` queries since the debt last changed already returned
+-        the backend's answer: max(0, debt / (1 - T) - done)."""
+-        if self.T >= 1.0:
+-            return 0
+-        return max(0, int(np.ceil(round(debt / (1.0 - self.T), 9))) - int(done))
+-
+-    def debt_stop(self, t, debt=0.0, stop_pos=None):
+-        """11-27 debt technique: the measured shortfall reached the budget. The cache serves nothing in the next batch or, if the debt
+-        needs more queries to be made up, until debt_pause_end (every query is a miss, so every query is labeled), and calibration
+-        and repopulation then use only queries from after the stop; the debt restarts at zero."""
++    def debt_stop(self, t):
++        """11-27 debt technique: the measured shortfall reached the budget. The cache serves nothing in the next batch (every query is
++        a miss, so every query is labeled), and calibration and repopulation then use only queries from after the stop; the debt
++        restarts at zero."""
+         self.win_start = t
+         self.cal = [c for c in self.cal if c[0] > t]
+         self.ref = [r for r in self.ref if r[0] > t]
+         self.audits = [r for r in self.audits if r[0] > t]
+         self.n_checks = 0
+-        self.hold_until = self.debt_pause_end(t, debt, stop_pos)
+-        self._owed_hold = self.hold_until if self.hold_until > t + self.a.batch else 0
++        self.hold_until = t + self.a.batch
+         self.debt = 0.0
+         self.debt_B = None          # 11-28 --debt-auto: measured again on the labels after the stop
+         if self.refit_mode == "after-stop":
+@@ -792,8 +771,7 @@
+         while the cache served nothing. The debt only falls on audited hits, so it cannot fall while abstaining; a debt stop
+         would restart it, but none can occur. Treat this as a stop for calibration: zero the debt (the aim falls to T and the debt
+         budget is measured again) and recalibrate on the window's labels, which are all misses and so unbiased. The cache keeps
+-        its contents. Returns True when it restarted. The hitless queries since the debt last changed already returned the backend's
+-        answer; they count toward the pause for the debt, so only the rest is paused (none if they cover it)."""
++        its contents. Returns True when it restarted."""
+         if not abstained:
+             self._abstain_first = None
+             return False
+@@ -804,11 +782,6 @@
+         if min(c[0] for c in self.cal) < self._abstain_first:
+             return False
+         self.events.append({"t": int(t), "event": "abstain_restart", "debt": float(self.debt), "aim": float(self.cal_target())})
+-        rest = self.debt_pause_rest(float(self.debt), getattr(self, "_misses_since_audit", 0))
+-        if rest > 0:
+-            self.hold_until = max(getattr(self, "hold_until", 0), t + self.a.batch * -(-rest // self.a.batch))
+-            self._owed_hold = self.hold_until
+-            self.events[-1]["pause_until"] = int(self.hold_until)
+         self.debt = 0.0
+         self.debt_B = None
+         if self.refit_mode == "after-stop":
+@@ -1318,10 +1291,22 @@
+             if self.acct is not None:
+                 self._ex["charged_bytes"] = {k_: float(v_) for k_, v_ in self.cache.charge_report().items()}
+             if getattr(self.cache, "index_builds", 0):
+-                self._ex["shell_index"] = dict(self.cache.core.shell_index_stats(), builds=self.cache.index_builds,
+-                                               build_s=self.cache.index_s)
++                self._ex["shell_index"] = self._shell_index_log()
+         if getattr(self.a, "og_recent_share", 0.0) > 0:
+             self._recent_step(qb, serve, t)
++
++    def _shell_index_log(self):
++        """Shell index counters plus the share of the indexed samples a lookup scans (running and this batch)."""
++        core = self.cache.core
++        st = core.shell_index_stats()
++        n = int(core.n_samples())
++        prev_lookups, prev_scanned = getattr(self, "_sidx_prev", (0, 0))
++        d_lookups, d_scanned = st["lookups"] - prev_lookups, st["samples_scanned"] - prev_scanned
++        self._sidx_prev = (st["lookups"], st["samples_scanned"])
++        self._sidx_denom = getattr(self, "_sidx_denom", 0) + d_lookups * n
++        return dict(st, builds=self.cache.index_builds, build_s=self.cache.index_s, samples=n,
++                    scan_share_batch=d_scanned / (d_lookups * n) if d_lookups * n else None,
++                    scan_share=st["samples_scanned"] / self._sidx_denom if self._sidx_denom else None)
+ 
+     def _recent_step(self, qb, serve, t):
+         """Recency segment (doc 9ar): every miss not already an entry becomes a shallow entry, its ordinary top-k
+@@ -1352,26 +1337,20 @@
+ 
+     def _aux_memory(self, new, sq):
+         """Memory held outside the cache budget by continuous greedy's population state at this batch (doc 9as),
+-        in vector equivalents (bytes / (4 x dim)): the candidates' deep lists as ids (R ids each, 4 bytes) and, if a
+-        system kept them until the decision, the candidates' deep-list vectors not already cached; the scoring
+-        set (past misses' top-k ids, 4 bytes each, plus a count); the calibration labels (time, score, label,
+-        weight: 16 bytes each); the per-entry credits (12 bytes each)."""
+-        a, cache, k = self.a, self.cache, self.k
++        in vector equivalents (bytes / (4 x dim)): the candidates' deep lists as ids (R ids each, 4 bytes); the
++        scoring set (past misses' top-k ids, 4 bytes each, plus a count); the calibration labels (time, score,
++        label, weight: 16 bytes each); the per-entry credits (12 bytes each). Candidate vectors are not counted:
++        decisions use the ids and the labels only."""
++        a, k = self.a, self.k
+         vb = 4.0 * self.D["db"].shape[1]
+         R = a.R
+         n_c = len(new)
+-        cand_vec = 0
+-        if n_c:
+-            rows = np.asarray(self.D["rank"][np.asarray(new, dtype=np.int64)])[:, :R].ravel()
+-            rows = np.unique(rows[rows >= 0])
+-            cand_vec = int((~cache.cached[rows]).sum()) if len(rows) else 0
+         n_cal = sum(len(c[1]) for c in self.cal)
+         n_cred = sum(len(cr) for _, cr in getattr(self, "og_credit", []))
+-        pb = self.acct.pool_bytes if self.acct is not None else 4
+-        by = {"cand_ids": n_c * R * 4, "cand_vectors": cand_vec * self.D["db"].shape[1] * pb, "scoring_set": len(sq) * (k + 1) * 4,
++        by = {"cand_ids": n_c * R * 4, "scoring_set": len(sq) * (k + 1) * 4,
+               "cal_labels": n_cal * 16, "credits": n_cred * 12}
+         self._aux_bytes = dict(by, total=sum(by.values()))
+-        return {"cand": n_c, "cand_ids_vec": n_c * R * 4 / vb, "cand_vectors": cand_vec,
++        return {"cand": n_c, "cand_ids_vec": n_c * R * 4 / vb,
+                 "score_q": int(len(sq)), "score_ids_vec": len(sq) * (k + 1) * 4 / vb,
+                 "cal_vec": n_cal * 16 / vb, "credit_vec": n_cred * 12 / vb, "budget_vec": float(self.M)}
+ 
+@@ -2649,7 +2628,7 @@
+                 if getattr(a, "alarm_mode", "audit") == "hold":
+                     # 11-26 zero risk for a known change: serve nothing in this batch (its requests all become fresh labels of
+                     # the changed database), then calibrate on post-change labels only
+-                    self.hold_until = max(t, getattr(self, "_owed_hold", 0))      # a debt pause still owed is not cut short
++                    self.hold_until = t
+                     # 11-27: with the debt technique, a hold is a stop: the damage count restarts (between two stops <= budget)
+                     self.debt = 0.0
+             # --update-every U: LRU / ogreedy admit and evict after every U requests of the
+@@ -2801,13 +2780,7 @@
+                                 T_["lat"][jj] = T_["dt"][jj] + self._compose_ms(pos_)
+                     self.events.append({"t": int(s + stop_i), "event": "debt_stop", "debt": float(d_),
+                                         "unserved_rest": int(conv.sum())})
+-                    self.debt_stop(t, d_, s + stop_i)
+-                    if self.hold_until > t + a.batch:
+-                        self.events[-1]["pause_until"] = int(self.hold_until)
+-            if audit.any():
+-                self._misses_since_audit = int((~serve)[int(np.flatnonzero(audit)[-1]) + 1:].sum())
+-            else:
+-                self._misses_since_audit = getattr(self, "_misses_since_audit", 0) + int((~serve).sum())
++                    self.debt_stop(t)
+             hits_prev = int(serve.sum())
+             if self.mini is not None:
+                 # mini cache upkeep: audited hits got the backend's answer too (misses were admitted at lookup)
+--- a/simulations/approximate_hits/qv_charge.py
++++ /dev/null
+@@ -1,46 +0,0 @@
+-"""Per-setting byte charge of the QVCache prefix runs.
+-
+-With QV_CHARGE_REGIONS=1 a prefix run gets the capacity (and the charged region count) that its own configuration has on the full
+-stream: sized at its PCA dimension and at min(full-stream region count of its (dims, buckets) pair, max_regions). The counts come
+-from region_counts.json of the cell (qv_region_counts.py). Without the variable nothing changes.
+-"""
+-import json
+-import os
+-
+-import qv_bytes
+-from qv_sweep import REPO, RES
+-
+-
+-def enabled() -> bool:
+-    return bool(os.environ.get("QV_CHARGE_REGIONS"))
+-
+-
+-def cell_dim(cell: dict) -> int:
+-    return cell.get("dim") or int(__import__("numpy").load(cell["q"].replace("/ann", str(REPO)), mmap_mode="r").shape[1])
+-
+-
+-def counts_path(w, b):
+-    return RES / w / f"b{b}" / "region_counts.json"
+-
+-
+-def regions_for(w, b, dims, buckets, cap=0):
+-    """Regions a (dims, buckets) setting is charged on the full stream; None when no count was measured."""
+-    path = counts_path(w, b)
+-    counts = json.loads(path.read_text()) if path.exists() else {}
+-    n = counts.get(f"{dims}x{buckets}")
+-    if n is None:
+-        return None
+-    return min(n, cap) if cap else n
+-
+-
+-def charge_args(w, b, dims, buckets, cap=0):
+-    """--capacity and --regions-charged of one prefix job ([] when charging is off). Raises qv_bytes.InfeasibleBudget when the
+-    fixed bytes leave no room for points, and SystemExit when the region count is missing."""
+-    if not enabled():
+-        return []
+-    regions = regions_for(w, b, dims, buckets, cap)
+-    if regions is None:
+-        raise SystemExit(f"{counts_path(w, b)} has no count for {dims}x{buckets}: run qv_region_counts.py first")
+-    cell = json.loads((RES / w / f"b{b}" / "cell.json").read_text())
+-    points = qv_bytes.capacity(cell["budget_bytes"], cell_dim(cell), cell["native_coord_bytes"], dims, regions, cell=f"{w}:b{b}")
+-    return ["--capacity", str(points), "--regions-charged", str(regions)]
+--- a/simulations/approximate_hits/qv_det_final.py
++++ b/simulations/approximate_hits/qv_det_final.py
+@@ -12,21 +12,14 @@
+ import sys
+ import json
+ import argparse
+-import functools
+-import time
+-from datetime import datetime
+ from pathlib import Path
+ from concurrent.futures import ThreadPoolExecutor
+ 
+-import numpy as np
+-
+ sys.path.insert(0, str(Path(__file__).parent))
+ import qv_bytes                          # noqa: E402
+-import qv_charge                         # noqa: E402
+ from qv_sweep import REPO, RES, _run     # noqa: E402
+ 
+ TARGET = 0.9
+-CHARGE_LIMIT = None
+ 
+ 
+ def load(f):
+@@ -57,9 +50,8 @@
+ 
+ 
+ def resize_plan(w, b, args, prefix_run):
+-    """Full-stream job for one prefix candidate, sized at the full-stream region count of its (dims, buckets) pair when the cell
+-    has one (region_counts.json), else at the region count of its prefix run."""
+-    regions = qv_charge.regions_for(w, b, args["pca_dim"], args["buckets"]) or end_regions(prefix_run) or qv_bytes.QV_REGIONS_ALLOWANCE
++    """Full-stream job for one prefix candidate, sized at the region count of its prefix run."""
++    regions = end_regions(prefix_run) or qv_bytes.QV_REGIONS_ALLOWANCE
+     return sized_args(w, b, args, regions)
+ 
+ 
+@@ -68,11 +60,6 @@
+     plan, infeasible = [], []
+     for f, r in cand:
+         tag = f.stem[:len(f.stem) - len(prefix)]
+-        runs = runs_dir(w, b)
+-        if (runs / f"first_full_{tag}.json").exists() and not (runs / f"full_{tag}.json").exists():
+-            infeasible.append(dict(setting=tag, max_regions=r["args"].get("max_regions") or 0,
+-                                   reason="full-stream region count left no room for points (first_full run, no resized run)"))
+-            continue
+         try:
+             sized = resize_plan(w, b, r["args"], r)
+         except qv_bytes.InfeasibleBudget as e:
+@@ -84,12 +71,7 @@
+ 
+ 
+ def write_infeasible(w, b, infeasible):
+-    """Adds the entries to infeasible_configs.json; entries already in the file stay."""
+-    path = RES / w / f"b{b}" / "infeasible_configs.json"
+-    merged = json.loads(path.read_text()) if path.exists() else []
+-    known = {e["setting"] for e in merged}
+-    merged += [e for e in infeasible if e["setting"] not in known]
+-    path.write_text(json.dumps(merged, indent=1))
++    (RES / w / f"b{b}" / "infeasible_configs.json").write_text(json.dumps(infeasible, indent=1))
+ 
+ 
+ def runs_dir(w, b):
+@@ -128,93 +110,6 @@
+         list(ex.map(lambda j: _run(*j), redo))
+ 
+ 
+-def finished(f):
+-    """A full-stream file with a result (a copy may hold a file that only has its args)."""
+-    return f.exists() and "retention" in load(f)
+-
+-
+-@functools.lru_cache(maxsize=None)
+-def cell_geometry(w, b):
+-    """(cell.json, query dimension) of a cell."""
+-    cell = load(RES / w / f"b{b}" / "cell.json")
+-    d = cell.get("dim") or int(np.load(cell["q"].replace("/ann", str(REPO)), mmap_mode="r").shape[1])
+-    return cell, d
+-
+-
+-def charge_share(w, b, run):
+-    """Logical bytes of the run's cache (points at its capacity, PCA state, measured region records) over the budget."""
+-    cell, d = cell_geometry(w, b)
+-    args = run["args"]
+-    regions = end_regions(run) or args.get("regions_charged", 0)
+-    used = (args["capacity"] * qv_bytes.point_bytes(d, cell["native_coord_bytes"])
+-            + qv_bytes.fixed_bytes(d, args["pca_dim"], regions))
+-    return used / cell["budget_bytes"]
+-
+-
+-def meets_floor(w, b, tag):
+-    f = runs_dir(w, b) / f"full_{tag}.json"
+-    if not finished(f):
+-        return False
+-    run = load(f)
+-    return run["retention"] >= TARGET and (CHARGE_LIMIT is None or charge_share(w, b, run) <= CHARGE_LIMIT)
+-
+-
+-def confirm_until_floor(plan, batch, workers, stop_at=None, batch_minutes=0.0, new_only=False, max_batches=None,
+-                        skip_batches=0, first_setting=None):
+-    """Full-stream runs of each cell's ordered candidates, `batch` at a time, until a batch holds a setting that meets the floor
+-    (or the candidates run out). A cell that already has a passing full run among its candidates is not run again. With stop_at
+-    (epoch seconds) no batch starts that would not end by then (batch_minutes). plan is cut to the candidates that were run
+-    or already had a run; returns whether the deadline stopped it.
+-    new_only: candidates that already have a full run count as tried and are skipped, and a stored passing run does not end the
+-    cell: the next batches of untried candidates run until one batch holds a pass (the selection then pools every full run).
+-    max_batches caps the batches started in this call. skip_batches drops the first skip_batches * batch of the untried candidates
+-    (with new_only), so another run can take them. first_setting drops the candidates before that setting in the candidate
+-    order, whatever has run."""
+-    rest = {k: list(cs) for k, cs in plan.items()}
+-    plan.clear()
+-    if first_setting is not None:
+-        rest = {k: cs[[tag for tag, _ in cs].index(first_setting):] for k, cs in rest.items()}
+-    if new_only:
+-        rest = {k: [c for c in cs if not finished(runs_dir(*k) / f"full_{c[0]}.json")] for k, cs in rest.items()}
+-        rest = {k: cs[skip_batches * batch:] for k, cs in rest.items()}
+-        done = {k for k, cs in rest.items() if not cs}
+-    else:
+-        done = {k for k, cs in rest.items() if any(meets_floor(*k, tag) for tag, _ in cs)}
+-    for k in done:
+-        plan[k] = [c for c in rest[k] if finished(runs_dir(*k) / f"full_{c[0]}.json")]
+-    if new_only:
+-        plan.update({k: [] for k in done})
+-    active = set(rest) - done
+-    stopped = False
+-    started = 0
+-    while active:
+-        if stop_at is not None and time.time() + batch_minutes * 60 > stop_at:
+-            stopped = True
+-            break
+-        if max_batches is not None and started >= max_batches:
+-            stopped = True
+-            break
+-        started += 1
+-        step = {k: rest[k][:batch] for k in active}
+-        for k in active:
+-            rest[k] = rest[k][batch:]
+-        confirm(step, workers)
+-        for k in list(active):
+-            plan.setdefault(k, []).extend(step[k])
+-            if any(meets_floor(*k, tag) for tag, _ in step[k]) or not rest[k]:
+-                active.discard(k)
+-    return stopped
+-
+-
+-def write_tried(plan, out_suffix, stopped):
+-    """Per cell: candidates that have a full-stream run, and whether any meets the floor."""
+-    for (w, b), cs in plan.items():
+-        tried = [tag for tag, _ in cs if finished(runs_dir(w, b) / f"full_{tag}.json")]
+-        (RES / w / f"b{b}" / f"ext_tried{out_suffix}.json").write_text(json.dumps(
+-            dict(settings_tried=len(tried), passed=any(meets_floor(w, b, t) for t in tried), stopped_at_deadline=stopped,
+-                 settings=tried), indent=1))
+-
+-
+ def select(plan, out_name):
+     """Write the final file of each planned cell from its full-stream runs; the cells with no finished run."""
+     missing = []
+@@ -222,17 +117,17 @@
+         best = None
+         for tag, args in cs:
+             f = runs_dir(w, b) / f"full_{tag}.json"
+-            if not finished(f):
++            if not f.exists():
+                 continue
+             r = load(f)
+-            meets = meets_floor(w, b, tag)
++            meets = r["retention"] >= TARGET
+             key = (meets, r["hit_rate"] if meets else r["retention"])
+             if best is None or key > best[0]:
+                 best = (key, tag, args, r)
+         if best:
+             key, tag, args, r = best
+             res = dict(workload=w, budget=b, setting=tag, hit_rate=[r["hit_rate"]], retention=[r["retention"]], hit_mean=r["hit_rate"],
+-                       retention_mean=r["retention"], meets_target_fresh=bool(key[0]), meets_target_in_selection=bool(key[0]),
++                       retention_mean=r["retention"], meets_target_fresh=bool(r["retention"] >= TARGET), meets_target_in_selection=bool(key[0]),
+                        deterministic=True, capacity=r["args"].get("capacity"), max_regions=r["args"].get("max_regions") or 0,
+                        regions_charged=r["args"].get("regions_charged"), regions_measured=end_regions(r),
+                        regions_within_charge=end_regions(r) is not None
+@@ -249,7 +144,7 @@
+     """settings plus every other full-stream run of the cell (they are shared across targets), for the selection only."""
+     known = {tag for tag, _ in settings}
+     extra = [(f.stem[len("full_"):], None) for f in sorted(runs_dir(w, b).glob("full_*.json"))
+-             if f.stem[len("full_"):] not in known and finished(f)]
++             if f.stem[len("full_"):] not in known]
+     return settings + extra
+ 
+ 
+@@ -264,23 +159,6 @@
+     if infeasible:
+         write_infeasible(w, b, json.loads((RES / w / f"b{b}" / "infeasible_configs.json").read_text()) + infeasible)
+     return plan or None
+-
+-
+-def write_candidate_list(cells, prefix, out):
+-    """Read-only: the confirm order of --until-floor for each cell. Never starts a run."""
+-    listing = {}
+-    for c in cells:
+-        w, b = c.split(":")
+-        runs = [(f, load(f)) for f in sorted(runs_dir(w, b).glob(f"*{prefix}.json")) if not f.name.startswith(("full_", "first_full_", "timed_"))]
+-        if not runs:
+-            sys.exit(f"{c}: no prefix runs ({prefix}) in {runs_dir(w, b)}; nothing is regenerated")
+-        ok = sorted([r for r in runs if r[1]["retention"] >= TARGET], key=lambda r: -r[1]["hit_rate"])
+-        rest = sorted([r for r in runs if r[1]["retention"] < TARGET], key=lambda r: -r[1]["retention"])
+-        listing[c] = [dict(setting=f.stem[:len(f.stem) - len(prefix)], prefix_hit=r["hit_rate"], prefix_retention=r["retention"],
+-                           meets_prefix_floor=r["retention"] >= TARGET,
+-                           full_run=(runs_dir(w, b) / f"full_{f.stem[:len(f.stem) - len(prefix)]}.json").exists()) for f, r in ok + rest]
+-    Path(out).write_text(json.dumps(dict(floor=TARGET, cells=listing), indent=1))
+-    print({c: len(v) for c, v in listing.items()}, "candidates;", out)
+ 
+ 
+ def main():
+@@ -296,30 +174,9 @@
+                     "confirmed for this target (a setting chosen for another target may meet this one)")
+     ap.add_argument("--out-suffix", default="", help="appended to the final file name (before .json), so an earlier file is kept")
+     ap.add_argument("--top", type=int, default=3, help="prefix settings confirmed on the full stream per cell")
+-    ap.add_argument("--until-floor", action="store_true", help="confirm candidates in batches of --top, in order of prefix hit rate "
+-                    "(prefix retention at the floor first, then the rest by prefix retention), until one meets the floor on the "
+-                    "full stream; at most --max-confirm candidates")
+-    ap.add_argument("--new-runs-only", action="store_true", help="with --until-floor: skip candidates that already have a full run "
+-                    "and ignore stored passing runs; stop at the first batch of new runs that holds a pass")
+-    ap.add_argument("--ranked-only", action="store_true", help="with --until-floor: only the candidates whose prefix retention "
+-                    "meets the floor (the cell's ranked list)")
+-    ap.add_argument("--skip-batches", type=int, default=0, help="with --new-runs-only: leave out the first N batches of untried candidates")
+-    ap.add_argument("--first-setting", help="with --until-floor: leave out the candidates before this setting in the candidate order")
+-    ap.add_argument("--max-batches", type=int, help="with --until-floor: start at most this many batches")
+-    ap.add_argument("--charge-limit", type=float, help="with --until-floor: a pass also needs a charge share of the budget at "
+-                    "most this (see charge_share)")
+-    ap.add_argument("--max-confirm", type=int, default=12)
+-    ap.add_argument("--stop-at", help="UTC time (ISO, e.g. 2026-12-27T13:00:00Z) after which --until-floor starts no new batch")
+-    ap.add_argument("--batch-minutes", type=float, default=0.0, help="with --stop-at: a batch starts only if it can end by then")
+-    ap.add_argument("--list-out", help="write the cell's candidates in confirm order (prefix hit rate, retention, whether a "
+-                    "full-stream run exists) to this file and exit; runs nothing; exits with an error when no prefix run exists")
+     a = ap.parse_args()
+-    global TARGET, CHARGE_LIMIT
++    global TARGET
+     TARGET = a.target - a.tol
+-    CHARGE_LIMIT = a.charge_limit
+-    if a.list_out:
+-        write_candidate_list(a.cells, a.prefix, a.list_out)
+-        return
+     out_name = "final.json" if abs(a.target - 0.9) < 1e-9 else f"final_T{a.target:g}.json"
+     out_name = out_name[:-len(".json")] + a.out_suffix + ".json"
+     if not a.timed:
+@@ -328,22 +185,12 @@
+             w, b = c.split(":")
+             runs = [(f, load(f)) for f in sorted(runs_dir(w, b).glob(f"*{a.prefix}.json")) if not f.name.startswith(("full_", "timed_"))]
+             ok = sorted([r for r in runs if r[1]["retention"] >= TARGET], key=lambda r: -r[1]["hit_rate"])
+-            if a.until_floor:
+-                rest = sorted([r for r in runs if r[1]["retention"] < TARGET], key=lambda r: -r[1]["retention"])
+-                plan[(w, b)], infeasible = feasible_candidates(w, b, ok if a.ranked_only else ok + rest, a.prefix, a.max_confirm)
+-            else:
+-                cand = ok if ok else sorted(runs, key=lambda r: -r[1]["retention"])
+-                plan[(w, b)], infeasible = feasible_candidates(w, b, cand, a.prefix, a.top if ok else 2)
++            cand = ok if ok else sorted(runs, key=lambda r: -r[1]["retention"])
++            plan[(w, b)], infeasible = feasible_candidates(w, b, cand, a.prefix, a.top if ok else 2)
+             write_infeasible(w, b, infeasible)
+             if not plan[(w, b)]:
+                 sys.exit(f"{c}: every candidate setting is infeasible at this budget")
+-        if a.until_floor:
+-            stop_at = datetime.fromisoformat(a.stop_at.replace("Z", "+00:00")).timestamp() if a.stop_at else None
+-            stopped = confirm_until_floor(plan, a.top, a.workers, stop_at, a.batch_minutes, a.new_runs_only, a.max_batches,
+-                                          a.skip_batches, a.first_setting)
+-            write_tried(plan, a.out_suffix, stopped)
+-        else:
+-            confirm(plan, a.workers)
++        confirm(plan, a.workers)
+         pool = {k: with_all_full_runs(*k, cs) for k, cs in plan.items()} if a.pool_full else plan
+         missing = select(pool, out_name)
+         # every uncapped candidate outgrew the budget on the full stream: confirm the region-capped candidates
+--- a/simulations/approximate_hits/qv_det_refine.py
++++ b/simulations/approximate_hits/qv_det_refine.py
+@@ -16,8 +16,6 @@
+ from concurrent.futures import ThreadPoolExecutor
+ 
+ sys.path.insert(0, str(Path(__file__).parent))
+-import qv_bytes                                                    # noqa: E402
+-import qv_charge                                                   # noqa: E402
+ import qv_sweep                                                    # noqa: E402
+ from qv_sweep import RES, _run, tag                                # noqa: E402
+ 
+@@ -36,15 +34,10 @@
+ 
+ 
+ def job(w, b, D, m, p, dims, bk, L=128, strat="SEQUENTIAL_LRU_ADAPTIVE", cap=0):
+-    """The job tuple, or None when the setting's charge leaves no room for points (QV_CHARGE_REGIONS)."""
+-    try:
+-        charge = qv_charge.charge_args(w, b, dims, bk, cap)
+-    except qv_bytes.InfeasibleBudget:
+-        return None
+     name = tag(D, m, p, dims, bk, cap) + (f"_L{L}" if L != 128 else "") + ("_" + strat if strat != "SEQUENTIAL_LRU_ADAPTIVE" else "") + f"_q{Q}"
+     return (w, b, name, ["--D", str(D), "--mini", str(m), "--p", str(p), "--pca-dim", str(dims), "--buckets", str(bk),
+                          "--memory-L", str(L), "--strategy", strat, "--max-queries", str(Q), "--det"]
+-            + charge + (["--max-regions", str(cap)] if cap else []))
++            + (["--max-regions", str(cap)] if cap else []))
+ 
+ 
+ def cap_of(args):
+@@ -118,7 +111,7 @@
+     a = ap.parse_args()
+     TARGET = a.target
+     for rnd in [round_a] * a.passes + [round_l]:
+-        jobs = [j for c in a.cells for j in rnd(*c.split(":")) if j is not None]
++        jobs = [j for c in a.cells for j in rnd(*c.split(":"))]
+         print(rnd.__name__, len(jobs), "jobs", flush=True)
+         with ThreadPoolExecutor(a.workers) as ex:
+             list(ex.map(lambda j: _run(*j), jobs))
+--- a/simulations/approximate_hits/qv_det_tune.py
++++ b/simulations/approximate_hits/qv_det_tune.py
+@@ -15,7 +15,6 @@
+ 
+ sys.path.insert(0, str(Path(__file__).parent))
+ import qv_bytes                                                    # noqa: E402
+-import qv_charge                                                   # noqa: E402
+ import qv_sweep                                                    # noqa: E402
+ from qv_sweep import RES, REPO, _run, tag                          # noqa: E402
+ 
+@@ -89,15 +88,10 @@
+             if not cap_feasible(w, b, dims, cap):
+                 skipped.append(dict(D=D, mini=m, p=p, pca_dim=dims, buckets=bk, max_regions=cap))
+                 continue
+-            try:
+-                charge = qv_charge.charge_args(w, b, dims, bk, cap)
+-            except qv_bytes.InfeasibleBudget:
+-                skipped.append(dict(D=D, mini=m, p=p, pca_dim=dims, buckets=bk, max_regions=cap))
+-                continue
+             name = tag(D, m, p, dims, bk, cap) + f"_q{a.max_queries}"
+             extra = ["--D", str(D), "--mini", str(m), "--p", str(p), "--pca-dim", str(dims), "--buckets", str(bk),
+                      "--max-queries", str(a.max_queries), "--det"]
+-            jobs.append((w, b, name, extra + charge + (["--max-regions", str(cap)] if cap else [])))
++            jobs.append((w, b, name, extra + (["--max-regions", str(cap)] if cap else [])))
+         (RES / w / f"b{b}" / "infeasible_caps.json").write_text(json.dumps(skipped, indent=1))
+         if not any(j[0] == w and j[1] == b for j in jobs):
+             sys.exit(f"{c}: every setting is infeasible at this budget")
+--- a/simulations/approximate_hits/qv_region_counts.py
++++ /dev/null
+@@ -1,59 +0,0 @@
+-#!/usr/bin/env python3
+-"""Full-stream PCA region count of every (dims, buckets) pair the QVCache tuning uses, per cell (region_counts.json).
+-
+-One run per pair on the whole stream (D 0, 2 mini-indexes, p 0.5: the setting that inserts the most). The count depends on the
+-stream and the pair, not on the cache size. qv_charge.py reads the file to charge each prefix run like its full-stream run.
+-
+-  QV_DIR=... QV_RES=qvcache_det QV_PCA_SAMPLE_RATE=10 python3 simulations/approximate_hits/qv_region_counts.py CELL ... [--workers 8]
+-"""
+-import sys
+-import json
+-import argparse
+-from pathlib import Path
+-from concurrent.futures import ThreadPoolExecutor
+-
+-sys.path.insert(0, str(Path(__file__).parent))
+-from qv_sweep import RES, _run            # noqa: E402
+-
+-PAIRS = [(16, 8), (32, 16), (64, 8), (16, 32), (16, 64), (24, 12), (32, 8), (64, 32)]
+-
+-
+-def run_name(dims, buckets):
+-    return f"regcount_r{dims}x{buckets}"
+-
+-
+-def job(w, b, dims, buckets):
+-    return (w, b, run_name(dims, buckets), ["--D", "0", "--mini", "2", "--p", "0.5", "--pca-dim", str(dims),
+-                                            "--buckets", str(buckets), "--det"])
+-
+-
+-def collect(w, b, pairs=PAIRS):
+-    counts = {}
+-    for dims, buckets in pairs:
+-        f = RES / w / f"b{b}" / "runs" / f"{run_name(dims, buckets)}.json"
+-        if f.exists():
+-            end = (json.loads(f.read_text()).get("pca_regions") or {}).get("end")
+-            if end is not None:
+-                counts[f"{dims}x{buckets}"] = int(end)
+-    return counts
+-
+-
+-def main():
+-    ap = argparse.ArgumentParser()
+-    ap.add_argument("cells", nargs="+")
+-    ap.add_argument("--workers", type=int, default=8)
+-    a = ap.parse_args()
+-    cells = [c.split(":") for c in a.cells]
+-    jobs = [job(w, b, dims, bk) for w, b in cells for dims, bk in PAIRS]
+-    with ThreadPoolExecutor(a.workers) as ex:
+-        list(ex.map(lambda j: _run(*j), jobs))
+-    for w, b in cells:
+-        counts = collect(w, b)
+-        if len(counts) != len(PAIRS):
+-            sys.exit(f"{w}:{b}: region counts missing for {sorted(set(f'{d}x{k}' for d, k in PAIRS) - set(counts))}")
+-        (RES / w / f"b{b}" / "region_counts.json").write_text(json.dumps(counts, indent=1))
+-        print(w, b, counts, flush=True)
+-
+-
+-if __name__ == "__main__":
+-    main()

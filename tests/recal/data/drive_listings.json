@@ -1,0 +1,54 @@
+{
+ "data": [
+  {
+   "path": "triviaqa-ip-sim-100k-0.99.npy",
+   "id": "id-0",
+   "size": 307314060
+  },
+  {
+   "path": "triviaqa-ip-sim-100k-0.6.npy",
+   "id": "id-1",
+   "size": 307569368
+  },
+  {
+   "path": "triviaqa-dpr-sim-100k-0.99-lineidx.npy",
+   "id": "id-2",
+   "size": 399756
+  },
+  {
+   "path": "triviaqa-dpr-sim-100k-0.6-lineidx.npy",
+   "id": "id-3",
+   "size": 400088
+  },
+  {
+   "path": "medrag-ip_100k-requests.npy",
+   "id": "id-4",
+   "size": 307600128
+  },
+  {
+   "path": "zipf_draw_100k.json",
+   "id": "id-5",
+   "size": null
+  },
+  {
+   "path": "paraphrases_100k.json",
+   "id": "id-6",
+   "size": null
+  },
+  {
+   "path": "rc-diffusiondb-requests.npy",
+   "id": "id-7",
+   "size": 204800128
+  },
+  {
+   "path": "row_to_passage_id.npy",
+   "id": "id-8",
+   "size": 77173784
+  },
+  {
+   "path": "requests.json",
+   "id": "id-9",
+   "size": null
+  }
+ ]
+}

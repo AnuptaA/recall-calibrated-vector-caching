@@ -1,0 +1,6 @@
+#!/bin/bash
+# u158-recal-state-timed-laion4: laion (timed, serial)
+cd "${RECAL_REPO:-.}" || exit 1
+export RECAL_BUCKET="${RECAL_BUCKET:?set RECAL_BUCKET}"
+export RECAL_BASELINE_ARMS="${RECAL_BASELINE_ARMS:-${RECAL_RUNS:-/data/runs/final}/p06b-replay/laion/timed_arms.json}"
+exec "${RECAL_PY:-.venv-core/bin/python}" scripts/rounds/run.py u158-recal-state-timed-laion4 laion

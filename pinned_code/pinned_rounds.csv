@@ -1,0 +1,13 @@
+round,pinned_commit,job_commit,runs,patch
+u237-pin-scaling-6b275ca-spacev,6b275ca,ea96e95,6,pinned_code/pins-6b275ca-6fff2a6-898edb5-9689449.patch
+u237b-pin-scaling-9689449-par2-spacev,9689449,0c1134f,12,pinned_code/pins-6b275ca-6fff2a6-898edb5-9689449.patch
+u239-pin-scaling-898edb5-spacev,898edb5,6850692,3,pinned_code/pins-6b275ca-6fff2a6-898edb5-9689449.patch
+u240-pin-updates-6fff2a6-triviaqa3,6fff2a6,32acdbf,4,pinned_code/pins-6b275ca-6fff2a6-898edb5-9689449.patch
+u241a-pin-updates-28ff21c-one-triviaqa3,28ff21c,15bc55e,1,pinned_code/pin-28ff21c.patch
+u241b-pin-updates-28ff21c-three-triviaqa3,28ff21c,f2fe497,3,pinned_code/pin-28ff21c.patch
+u242-pin-ablation-1d44fbc-laion,1d44fbc,0714854,1,pinned_code/pin-1d44fbc.patch
+u243-pin-ablation-1d44fbc-triviaqa3,1d44fbc,0714854,2,pinned_code/pin-1d44fbc.patch
+u244-pin-ablation-d970629-laion,d970629,4e83927,1,pinned_code/pin-d970629.patch
+u245-pin-ablation-d970629-triviaqa3,d970629,4e83927,2,pinned_code/pin-d970629.patch
+u079-tq250-burst,6fff2a6,,2,pinned_code/pins-6b275ca-6fff2a6-898edb5-9689449.patch
+u083d-tq250-gradual,28ff21c,,2,pinned_code/pin-28ff21c.patch
